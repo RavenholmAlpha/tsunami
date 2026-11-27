@@ -1179,24 +1179,37 @@ func buildFrontingKeys(config Config) ([][32]byte, error) {
 	if !config.Fronting.Enabled {
 		return nil, nil
 	}
-	if config.Fronting.Secret != "" {
+	if strings.TrimSpace(config.Fronting.Secret) != "" {
 		return [][32]byte{fronting.KeyFromSecret(config.Fronting.Secret)}, nil
 	}
 
-	// Compatibility fallback for single-user deployments: derive one key from
-	// the first user with a password/token hash. Do NOT add every user as a
+	// Compatibility fallback for single-user deployments only: derive one key
+	// from the sole user with a password/token hash. Do NOT add every user as a
 	// fronting key: VerifyRequest computes one HMAC per key for every probe,
 	// so a large user list turns unauthenticated requests into CPU DoS, and it
 	// widens the fronting credential to every account on the server.
+	// Reject multi-user configs without an explicit fronting_secret up front so
+	// users 2..N do not silently fail fronting auth with decoy 404s.
+	var (
+		fallbackKey  [32]byte
+		fallbackName string
+		fallbackKind string
+		haveKey      bool
+	)
+	distinctKeys := make(map[[32]byte]struct{}, len(config.Users))
 	for _, user := range config.Users {
 		if user == nil {
 			continue
 		}
-		if user.Password != "" {
-			log.Printf("tsunami fronting: fronting_secret is not configured; deriving the fronting key from user %q password (deprecated: configure a separate fronting secret)", user.Name)
-			return [][32]byte{fronting.KeyFromSecret(user.Password)}, nil
-		}
-		if user.TokenHash != "" {
+		var (
+			key  [32]byte
+			kind string
+		)
+		switch {
+		case user.Password != "":
+			key = fronting.KeyFromSecret(user.Password)
+			kind = "password"
+		case user.TokenHash != "":
 			decoded, err := hex.DecodeString(strings.TrimSpace(user.TokenHash))
 			if err != nil {
 				return nil, fmt.Errorf("tsunami fronting: decode token hash for user %q: %w", user.Name, err)
@@ -1204,13 +1217,27 @@ func buildFrontingKeys(config Config) ([][32]byte, error) {
 			if len(decoded) != protocol.AuthHashLen {
 				return nil, fmt.Errorf("tsunami fronting: token hash for user %q has length %d", user.Name, len(decoded))
 			}
-			log.Printf("tsunami fronting: fronting_secret is not configured; deriving the fronting key from user %q token hash (deprecated: configure a separate fronting secret)", user.Name)
-			var key [32]byte
 			copy(key[:], decoded)
-			return [][32]byte{key}, nil
+			kind = "token hash"
+		default:
+			continue
 		}
+		if !haveKey {
+			fallbackKey = key
+			fallbackName = user.Name
+			fallbackKind = kind
+			haveKey = true
+		}
+		distinctKeys[key] = struct{}{}
 	}
-	return nil, fmt.Errorf("tsunami fronting: fronting_secret or a static user with a password is required")
+	if !haveKey {
+		return nil, fmt.Errorf("tsunami fronting: fronting_secret or a static user with a password is required")
+	}
+	if len(distinctKeys) > 1 {
+		return nil, fmt.Errorf("tsunami fronting: fronting_secret is required when multiple users (%d distinct credentials) are configured; leaving it empty only authenticates the first user and rejects all others", len(distinctKeys))
+	}
+	log.Printf("tsunami fronting: fronting_secret is not configured; deriving the fronting key from user %q %s (deprecated: configure a separate fronting secret before adding more users)", fallbackName, fallbackKind)
+	return [][32]byte{fallbackKey}, nil
 }
 
 type tcpTuningListener struct {
