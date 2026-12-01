@@ -474,6 +474,118 @@ func TestWebSocketLargeWriteChunkingAndDirectRead(t *testing.T) {
 	}
 }
 
+func TestWebSocketStreamingPartialReadUnmask(t *testing.T) {
+	cRaw, sRaw := net.Pipe()
+	defer cRaw.Close()
+	defer sRaw.Close()
+
+	clientWS := NewWebSocketConn(cRaw, nil, true)
+	serverWS := NewWebSocketConn(sRaw, nil, false)
+
+	// Payload spans multiple unaligned partial reads (7B, 13B, 1021B) across 4-byte mask phases.
+	const total = 100 * 1024
+	want := make([]byte, total)
+	for i := range want {
+		want[i] = byte((i*31 + i>>5) ^ 0x5A)
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		defer close(errCh)
+		if _, err := clientWS.Write(want); err != nil {
+			errCh <- err
+			return
+		}
+		// Read echoed bytes back in awkward non-power-of-two chunks.
+		got := make([]byte, 0, total)
+		stepSizes := []int{7, 13, 251, 1021, 4093}
+		buf := make([]byte, 4096)
+		for idx := 0; len(got) < total; idx++ {
+			sz := stepSizes[idx%len(stepSizes)]
+			if rem := total - len(got); sz > rem {
+				sz = rem
+			}
+			n, err := clientWS.Read(buf[:sz])
+			if n > 0 {
+				got = append(got, buf[:n]...)
+			}
+			if err != nil {
+				errCh <- err
+				return
+			}
+		}
+		if !bytes.Equal(got, want) {
+			errCh <- errors.New("client streaming partial read mismatch")
+		}
+	}()
+
+	// Server reads masked payload in tiny unaligned chunks, then echoes back unmasked.
+	srvGot := make([]byte, 0, total)
+	stepSizes := []int{3, 11, 61, 509, 2053}
+	buf := make([]byte, 2053)
+	for idx := 0; len(srvGot) < total; idx++ {
+		sz := stepSizes[idx%len(stepSizes)]
+		if rem := total - len(srvGot); sz > rem {
+			sz = rem
+		}
+		n, err := serverWS.Read(buf[:sz])
+		if n > 0 {
+			srvGot = append(srvGot, buf[:n]...)
+		}
+		if err != nil {
+			t.Fatalf("server partial Read: %v", err)
+		}
+	}
+	if !bytes.Equal(srvGot, want) {
+		t.Fatal("server streaming unmask mismatch")
+	}
+	if _, err := serverWS.Write(srvGot); err != nil {
+		t.Fatalf("server Write: %v", err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("client failed: %v", err)
+	}
+}
+
+func TestSplitH2ServerBulkAsyncAndSmallSyncOrdering(t *testing.T) {
+	reg := NewSplitSessionRegistry()
+	defer reg.CloseAll()
+
+	bw := newBufferedFlushWriter(512 * 1024)
+	req, _ := http.NewRequest(http.MethodGet, "https://example.com/assets/update", nil)
+	conn, err := reg.AttachDownlink("abcdef0123456789abcdef0123456789", bw, req)
+	if err != nil {
+		t.Fatalf("AttachDownlink: %v", err)
+	}
+
+	// Interleave small (<= 16 KiB sync) and large (> 16 KiB async) writes and
+	// verify exact byte order after Close flushes the async downlink pipeline.
+	var want bytes.Buffer
+	chunks := [][]byte{
+		bytes.Repeat([]byte("a"), 256),        // small sync
+		bytes.Repeat([]byte("B"), 40*1024),    // bulk async
+		bytes.Repeat([]byte("c"), 1024),       // small sync (drains bulk first)
+		bytes.Repeat([]byte("D"), 64*1024),    // bulk async
+		bytes.Repeat([]byte("E"), 96*1024),    // bulk async back-to-back
+		bytes.Repeat([]byte("f"), 512),        // small sync
+		bytes.Repeat([]byte("G"), 32*1024),    // trailing bulk async flushed by Close
+	}
+	for i, c := range chunks {
+		if _, err := conn.Write(c); err != nil {
+			t.Fatalf("Write chunk %d: %v", i, err)
+		}
+		want.Write(c)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	got := bw.raw.Bytes()
+	if !bytes.Equal(got, want.Bytes()) {
+		t.Fatalf("SplitH2ServerConn mixed sync/async order mismatch: got %d bytes, want %d bytes", len(got), want.Len())
+	}
+}
+
 func strconvParseUint(s string) (uint64, error) {
 	if s == "" {
 		return 0, errors.New("empty")

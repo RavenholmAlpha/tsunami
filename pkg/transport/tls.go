@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"runtime"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -130,15 +129,7 @@ func (c *TCPConfig) ApplyTCPOptions(conn *net.TCPConn) error {
 	}
 
 	if err := applyTCPBuffers(conn, c); err != nil {
-		fmt.Printf("tsunami: TCP buffer tuning warning: %v\n", err)
-	}
-
-	// Platform-specific: BBR congestion control (Linux only)
-	if runtime.GOOS == "linux" {
-		if err := applyLinuxTCPOptions(conn, c); err != nil {
-			// Non-fatal: log and continue
-			fmt.Printf("tsunami: linux TCP tuning warning: %v\n", err)
-		}
+		fmt.Printf("tsunami: TCP tuning warning: %v\n", err)
 	}
 
 	return nil

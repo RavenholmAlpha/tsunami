@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -130,7 +131,12 @@ func (nc *NonceCache) shardMaxEntries() int {
 
 // Add records a nonce. Returns false if the nonce was already seen (replay).
 func (nc *NonceCache) Add(nonce string) bool {
-	nowNano := time.Now().UnixNano()
+	return nc.AddAt(nonce, time.Now().UnixNano())
+}
+
+// AddAt records a nonce using a caller-supplied UnixNano timestamp, avoiding
+// redundant time.Now() calls when VerifyRequest already captured the timestamp.
+func (nc *NonceCache) AddAt(nonce string, nowNano int64) bool {
 	cutoff := nowNano - nc.ttl.Nanoseconds()
 
 	var raw [16]byte
@@ -365,6 +371,40 @@ func StripAuthHeaders(h http.Header) {
 
 var staticAuthVersionSlice = []string{authVersion}
 
+type cachedUnixDate struct {
+	sec     int64
+	ts      string
+	hdr     []string
+	httpHdr []string
+}
+
+var lastCachedUnixDate atomic.Pointer[cachedUnixDate]
+
+func getCachedUnixDate(now time.Time) *cachedUnixDate {
+	sec := now.Unix()
+	if cur := lastCachedUnixDate.Load(); cur != nil && cur.sec == sec {
+		return cur
+	}
+	var tsBuf [24]byte
+	ts := string(strconv.AppendInt(tsBuf[:0], sec, 10))
+	httpDate := now.UTC().Format(http.TimeFormat)
+	entry := &cachedUnixDate{
+		sec:     sec,
+		ts:      ts,
+		hdr:     []string{ts},
+		httpHdr: []string{httpDate},
+	}
+	lastCachedUnixDate.Store(entry)
+	return entry
+}
+
+// CachedHTTPDateHeader returns a 1-second-cached RFC1123 HTTP Date header slice
+// matching net/http's http.TimeFormat so high-rate Split-H2 POST responses do
+// not format time.Now().UTC() on every response.
+func CachedHTTPDateHeader(now time.Time) []string {
+	return getCachedUnixDate(now).httpHdr
+}
+
 func firstHeader(h http.Header, canonicalKey string) string {
 	if h == nil {
 		return ""
@@ -375,29 +415,85 @@ func firstHeader(h http.Header, canonicalKey string) string {
 	return ""
 }
 
+// SignRequestPrepared signs a pre-built Split-H2 request using caller-owned
+// dynVals storage so steady-state upload workers incur only 1 string allocation
+// per POST (combining seq, nonce, and Authorization into one contiguous string).
+func SignRequestPrepared(req *http.Request, key [32]byte, now time.Time, rawNonce [16]byte, dynVals *[3]string, seqUint *uint64) {
+	dateEntry := getCachedUnixDate(now)
+	ts := dateEntry.ts
+	sid := firstHeader(req.Header, HeaderSessionID)
+
+	const sigPrefix = "HMAC-SHA256 Signature="
+	const authLen = len(sigPrefix) + sha256.Size*2 // 86 bytes
+	var combined [20 + 32 + authLen]byte
+	off := 0
+	var seqStr string
+	seqStart, seqEnd := 0, 0
+	if seqUint != nil {
+		seqSlice := strconv.AppendUint(combined[:0], *seqUint, 10)
+		seqEnd = len(seqSlice)
+		off = seqEnd
+	} else {
+		seqStr = firstHeader(req.Header, HeaderStreamSeq)
+	}
+	nonceStart := off
+	hex.Encode(combined[nonceStart:nonceStart+32], rawNonce[:])
+	nonceEnd := nonceStart + 32
+	off = nonceEnd
+
+	// Compute HMAC using stack byte slices so only 1 heap string is allocated.
+	if seqUint != nil {
+		sum := computeMACBytesParts(req.Method, req.URL.EscapedPath(), req.Host, ts, combined[nonceStart:nonceEnd], sid, combined[seqStart:seqEnd], key)
+		copy(combined[off:], sigPrefix)
+		hex.Encode(combined[off+len(sigPrefix):off+authLen], sum[:])
+		s := string(combined[:off+authLen])
+		dynVals[0] = s[seqStart:seqEnd]
+		dynVals[1] = s[nonceStart:nonceEnd]
+		dynVals[2] = s[off : off+authLen]
+		req.Header[headerVersion] = staticAuthVersionSlice
+		req.Header[headerDate] = dateEntry.hdr
+		req.Header[HeaderStreamSeq] = dynVals[0:1]
+		req.Header[headerNonce] = dynVals[1:2]
+		req.Header[headerAuth] = dynVals[2:3]
+		return
+	}
+	sum := computeMACBytesParts(req.Method, req.URL.EscapedPath(), req.Host, ts, combined[nonceStart:nonceEnd], sid, nil, key, seqStr)
+	copy(combined[off:], sigPrefix)
+	hex.Encode(combined[off+len(sigPrefix):off+authLen], sum[:])
+	s := string(combined[:off+authLen])
+	dynVals[1] = s[nonceStart:nonceEnd]
+	dynVals[2] = s[off : off+authLen]
+	req.Header[headerVersion] = staticAuthVersionSlice
+	req.Header[headerDate] = dateEntry.hdr
+	req.Header[headerNonce] = dynVals[1:2]
+	req.Header[headerAuth] = dynVals[2:3]
+}
+
 // SignRequestWithRawNonce adds HTTP-layer authentication headers using a
 // caller-supplied 128-bit cryptographic nonce. When HeaderSessionID or
 // HeaderStreamSeq are set on req, they are bound into the HMAC signature.
 func SignRequestWithRawNonce(req *http.Request, key [32]byte, now time.Time, rawNonce [16]byte) {
-	var nonceHex [32]byte
-	hex.Encode(nonceHex[:], rawNonce[:])
-	nonce := string(nonceHex[:])
-
-	var tsBuf [24]byte
-	ts := string(strconv.AppendInt(tsBuf[:0], now.Unix(), 10))
-
+	dateEntry := getCachedUnixDate(now)
+	ts := dateEntry.ts
 	sid := firstHeader(req.Header, HeaderSessionID)
 	seq := firstHeader(req.Header, HeaderStreamSeq)
 
-	req.Header[headerVersion] = staticAuthVersionSlice
-	req.Header[headerDate] = []string{ts}
-	req.Header[headerNonce] = []string{nonce}
-	sum := computeMACBytes(req.Method, req.URL.EscapedPath(), req.Host, ts, nonce, sid, seq, key)
 	const sigPrefix = "HMAC-SHA256 Signature="
-	var authBuf [len(sigPrefix) + sha256.Size*2]byte
-	copy(authBuf[:], sigPrefix)
-	hex.Encode(authBuf[len(sigPrefix):], sum[:])
-	req.Header[headerAuth] = []string{string(authBuf[:])}
+	const authLen = len(sigPrefix) + sha256.Size*2
+	var combined [32 + authLen]byte
+	hex.Encode(combined[:32], rawNonce[:])
+	sum := computeMACBytesParts(req.Method, req.URL.EscapedPath(), req.Host, ts, combined[:32], sid, nil, key, seq)
+	copy(combined[32:], sigPrefix)
+	hex.Encode(combined[32+len(sigPrefix):], sum[:])
+
+	s := string(combined[:])
+	vals := make([]string, 2)
+	vals[0] = s[:32]
+	vals[1] = s[32:]
+	req.Header[headerVersion] = staticAuthVersionSlice
+	req.Header[headerDate] = dateEntry.hdr
+	req.Header[headerNonce] = vals[0:1]
+	req.Header[headerAuth] = vals[1:2]
 }
 
 // SignRequest adds HTTP-layer authentication headers. When HeaderSessionID or
@@ -414,56 +510,67 @@ func SignRequest(req *http.Request, key [32]byte, now time.Time) error {
 // VerifyRequest checks HTTP-layer auth against any accepted key.
 // The nonceCache parameter prevents replay attacks; pass nil to skip replay protection.
 func VerifyRequest(req *http.Request, keys [][32]byte, now time.Time, skew time.Duration, nonceCache ...*NonceCache) bool {
+	_, _, _, ok := VerifySplitRequest(req, keys, now, skew, nonceCache...)
+	return ok
+}
+
+// VerifySplitRequest validates HTTP-layer auth and returns any validated
+// Split-H2 session ID and parsed stream sequence number so callers avoid
+// redundant header canonicalization and strconv.ParseUint calls.
+func VerifySplitRequest(req *http.Request, keys [][32]byte, now time.Time, skew time.Duration, nonceCache ...*NonceCache) (sid string, seq uint64, hasSeq bool, ok bool) {
 	if len(keys) == 0 {
-		return false
+		return "", 0, false, false
 	}
 	if firstHeader(req.Header, headerVersion) != authVersion {
-		return false
+		return "", 0, false, false
 	}
 	ts := firstHeader(req.Header, headerDate)
 	nonce := firstHeader(req.Header, headerNonce)
 	authHeader := firstHeader(req.Header, headerAuth)
 	if ts == "" || nonce == "" || authHeader == "" {
-		return false
+		return "", 0, false, false
 	}
 	const sigPrefix = "HMAC-SHA256 Signature="
 	if len(authHeader) <= len(sigPrefix) || authHeader[:len(sigPrefix)] != sigPrefix {
-		return false
+		return "", 0, false, false
 	}
 	got := authHeader[len(sigPrefix):]
 	if len(got) != sha256.Size*2 {
-		return false
+		return "", 0, false, false
 	}
 	var gotMAC [sha256.Size]byte
 	if !decodeHex32(got, &gotMAC) {
-		return false
+		return "", 0, false, false
 	}
 	if len(nonce) < 16 || len(nonce) > 128 {
-		return false
+		return "", 0, false, false
 	}
 	timestamp, err := strconv.ParseInt(ts, 10, 64)
 	if err != nil {
-		return false
+		return "", 0, false, false
 	}
 	when := time.Unix(timestamp, 0)
 	if when.After(now.Add(skew)) || when.Before(now.Add(-skew)) {
-		return false
+		return "", 0, false, false
 	}
 
-	sid := firstHeader(req.Header, HeaderSessionID)
-	seq := firstHeader(req.Header, HeaderStreamSeq)
+	sid = firstHeader(req.Header, HeaderSessionID)
+	seqStr := firstHeader(req.Header, HeaderStreamSeq)
 	if sid != "" {
 		if len(sid) < 16 || len(sid) > 64 || len(sid)%2 != 0 || !isHexString(sid) {
-			return false
+			return "", 0, false, false
 		}
 	}
-	if seq != "" {
+	if seqStr != "" {
 		if sid == "" {
-			return false
+			return "", 0, false, false
 		}
-		if _, err := strconv.ParseUint(seq, 10, 64); err != nil {
-			return false
+		parsedSeq, err := strconv.ParseUint(seqStr, 10, 64)
+		if err != nil {
+			return "", 0, false, false
 		}
+		seq = parsedSeq
+		hasSeq = true
 	}
 
 	requestPath := req.URL.EscapedPath()
@@ -473,22 +580,90 @@ func VerifyRequest(req *http.Request, keys [][32]byte, now time.Time, skew time.
 
 	valid := false
 	for _, key := range keys {
-		want := computeMACBytes(req.Method, requestPath, req.Host, ts, nonce, sid, seq, key)
+		want := computeMACBytes(req.Method, requestPath, req.Host, ts, nonce, sid, seqStr, key)
 		if subtle.ConstantTimeCompare(gotMAC[:], want[:]) == 1 {
 			valid = true
 			break
 		}
 	}
 	if !valid {
-		return false
+		return "", 0, false, false
 	}
 
 	if len(nonceCache) > 0 && nonceCache[0] != nil {
-		if !nonceCache[0].Add(nonce) {
-			return false
+		if !nonceCache[0].AddAt(nonce, now.UnixNano()) {
+			return "", 0, false, false
 		}
 	}
-	return true
+	return sid, seq, hasSeq, true
+}
+
+func computeMACBytesParts(method, requestPath, host, ts string, nonceBytes []byte, sid string, seqBytes []byte, key [32]byte, seqFallback ...string) [sha256.Size]byte {
+	var seqStr string
+	if len(seqFallback) > 0 {
+		seqStr = seqFallback[0]
+	}
+	seqLen := len(seqBytes)
+	if seqLen == 0 {
+		seqLen = len(seqStr)
+	}
+	need := len(method) + 1 + len(requestPath) + 1 + len(host) + 1 + len(ts) + 1 + len(nonceBytes)
+	hasSplit := sid != "" || seqLen > 0
+	if hasSplit {
+		need += 2 + len(sid) + seqLen
+	}
+
+	var innerStack [sha256.BlockSize + 512]byte
+	var inner []byte
+	if sha256.BlockSize+need <= len(innerStack) {
+		inner = innerStack[:sha256.BlockSize]
+	} else {
+		inner = make([]byte, sha256.BlockSize, sha256.BlockSize+need)
+	}
+	for i := 0; i < len(key); i++ {
+		inner[i] = key[i] ^ 0x36
+	}
+	for i := len(key); i < sha256.BlockSize; i++ {
+		inner[i] = 0x36
+	}
+
+	inner = append(inner, method...)
+	inner = append(inner, '\n')
+	inner = append(inner, requestPath...)
+	inner = append(inner, '\n')
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		inner = append(inner, c)
+	}
+	inner = append(inner, '\n')
+	inner = append(inner, ts...)
+	inner = append(inner, '\n')
+	inner = append(inner, nonceBytes...)
+	if hasSplit {
+		inner = append(inner, '\n')
+		inner = append(inner, sid...)
+		inner = append(inner, '\n')
+		if len(seqBytes) > 0 {
+			inner = append(inner, seqBytes...)
+		} else {
+			inner = append(inner, seqStr...)
+		}
+	}
+
+	innerSum := sha256.Sum256(inner)
+
+	var outer [sha256.BlockSize + sha256.Size]byte
+	for i := 0; i < len(key); i++ {
+		outer[i] = key[i] ^ 0x5c
+	}
+	for i := len(key); i < sha256.BlockSize; i++ {
+		outer[i] = 0x5c
+	}
+	copy(outer[sha256.BlockSize:], innerSum[:])
+	return sha256.Sum256(outer[:])
 }
 
 func computeMACBytes(method, requestPath, host, ts, nonce, sid, seq string, key [32]byte) [sha256.Size]byte {

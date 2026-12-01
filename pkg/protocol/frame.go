@@ -1,7 +1,6 @@
 package protocol
 
 import (
-	"bufio"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -318,9 +317,14 @@ func (fw *FrameWriter) WriteFrames(frames []*Frame) error {
 	return err
 }
 
-// FrameReader provides frame reading from a connection.
+// FrameReader provides frame reading from a connection with a compact
+// internal buffer and direct-into-pool bypass for large payloads.
 type FrameReader struct {
 	r         io.Reader
+	buf       []byte
+	rPos      int
+	wPos      int
+	rErr      error
 	waste     []byte
 	scratch   Frame
 	headerBuf [FrameHeaderLen]byte
@@ -332,22 +336,167 @@ func NewFrameReader(r io.Reader) *FrameReader {
 	return &FrameReader{r: r}
 }
 
-// NewBufferedFrameReader creates a FrameReader backed by a bufio.Reader of at
-// least bufSize bytes so header+payload reads do not issue two syscalls per frame.
+// NewBufferedFrameReader creates a FrameReader backed by a lightweight internal
+// buffer of bufSize bytes so header+small-payload reads avoid double syscalls,
+// while remaining payloads >= bufSize bypass directly into pooled receive slices.
 func NewBufferedFrameReader(r io.Reader, bufSize int) *FrameReader {
-	if _, ok := r.(*bufio.Reader); !ok && bufSize > 0 {
-		r = bufio.NewReaderSize(r, bufSize)
+	if bufSize <= 0 {
+		return &FrameReader{r: r}
 	}
-	return &FrameReader{r: r}
+	return &FrameReader{
+		r:   r,
+		buf: make([]byte, bufSize),
+	}
+}
+
+func (fr *FrameReader) readExact(dst []byte) error {
+	off := 0
+	if fr.rPos < fr.wPos {
+		n := copy(dst, fr.buf[fr.rPos:fr.wPos])
+		fr.rPos += n
+		if fr.rPos == fr.wPos {
+			fr.rPos, fr.wPos = 0, 0
+		}
+		off = n
+		if off == len(dst) {
+			return nil
+		}
+	}
+	if fr.rErr != nil {
+		err := fr.rErr
+		fr.rErr = nil
+		if off > 0 && err == io.EOF {
+			return io.ErrUnexpectedEOF
+		}
+		return err
+	}
+	// Direct-into-destination bypass: when our compact buffer is empty and the
+	// caller wants at least a full buffer's worth of data (e.g. remaining 48 KiB
+	// of a 64 KiB CmdPSH frame), read straight into dst without an extra memcpy.
+	if len(fr.buf) == 0 || len(dst)-off >= len(fr.buf) {
+		_, err := io.ReadFull(fr.r, dst[off:])
+		if off > 0 && err == io.EOF {
+			return io.ErrUnexpectedEOF
+		}
+		return err
+	}
+	for off < len(dst) {
+		n, err := fr.r.Read(fr.buf)
+		if n > 0 {
+			copied := copy(dst[off:], fr.buf[:n])
+			off += copied
+			if copied < n {
+				fr.rPos = copied
+				fr.wPos = n
+				if err != nil {
+					fr.rErr = err
+				}
+				return nil
+			}
+			if off == len(dst) {
+				if err != nil {
+					fr.rErr = err
+				}
+				return nil
+			}
+		}
+		if err != nil {
+			if off > 0 && err == io.EOF {
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func (fr *FrameReader) discardExact(rem int) error {
+	if rem <= 0 {
+		return nil
+	}
+	if fr.rPos < fr.wPos {
+		avail := fr.wPos - fr.rPos
+		if avail >= rem {
+			fr.rPos += rem
+			if fr.rPos == fr.wPos {
+				fr.rPos, fr.wPos = 0, 0
+			}
+			return nil
+		}
+		rem -= avail
+		fr.rPos, fr.wPos = 0, 0
+	}
+	if fr.rErr != nil {
+		err := fr.rErr
+		fr.rErr = nil
+		if err == io.EOF {
+			return io.ErrUnexpectedEOF
+		}
+		return err
+	}
+	if len(fr.buf) > 0 {
+		for rem > 0 {
+			n, err := fr.r.Read(fr.buf)
+			if n > 0 {
+				if n >= rem {
+					fr.rPos = rem
+					fr.wPos = n
+					if fr.rPos == fr.wPos {
+						fr.rPos, fr.wPos = 0, 0
+					}
+					if err != nil {
+						fr.rErr = err
+					}
+					return nil
+				}
+				rem -= n
+			}
+			if err != nil {
+				if err == io.EOF {
+					return io.ErrUnexpectedEOF
+				}
+				return err
+			}
+		}
+		return nil
+	}
+	if len(fr.waste) == 0 {
+		fr.waste = make([]byte, 4096)
+	}
+	for rem > 0 {
+		chunk := rem
+		if chunk > len(fr.waste) {
+			chunk = len(fr.waste)
+		}
+		if _, err := io.ReadFull(fr.r, fr.waste[:chunk]); err != nil {
+			return err
+		}
+		rem -= chunk
+	}
+	return nil
 }
 
 // ReadFrame reads and decodes the next frame.
 func (fr *FrameReader) ReadFrame() (*Frame, error) {
-	return DecodeFrame(fr.r)
+	if err := fr.readExact(fr.headerBuf[:]); err != nil {
+		return nil, fmt.Errorf("tsunami: read frame header: %w", err)
+	}
+	f := &Frame{
+		Command:  Command(fr.headerBuf[0]),
+		StreamID: binary.BigEndian.Uint32(fr.headerBuf[1:5]),
+	}
+	dataLen := int(binary.BigEndian.Uint16(fr.headerBuf[5:7]))
+	if dataLen > 0 {
+		f.Data = make([]byte, dataLen)
+		if err := fr.readExact(f.Data); err != nil {
+			return nil, fmt.Errorf("tsunami: read frame data: %w", err)
+		}
+	}
+	return f, nil
 }
 
 func (fr *FrameReader) readFramePooled() (*Frame, *[]byte, error) {
-	if _, err := io.ReadFull(fr.r, fr.headerBuf[:]); err != nil {
+	if err := fr.readExact(fr.headerBuf[:]); err != nil {
 		return nil, nil, fmt.Errorf("tsunami: read frame header: %w", err)
 	}
 
@@ -361,19 +510,8 @@ func (fr *FrameReader) readFramePooled() (*Frame, *[]byte, error) {
 	}
 
 	if cmd == CmdWaste {
-		if len(fr.waste) == 0 {
-			fr.waste = make([]byte, 4096)
-		}
-		rem := dataLen
-		for rem > 0 {
-			chunk := rem
-			if chunk > len(fr.waste) {
-				chunk = len(fr.waste)
-			}
-			if _, err := io.ReadFull(fr.r, fr.waste[:chunk]); err != nil {
-				return nil, nil, fmt.Errorf("tsunami: read frame data: %w", err)
-			}
-			rem -= chunk
+		if err := fr.discardExact(dataLen); err != nil {
+			return nil, nil, fmt.Errorf("tsunami: read frame data: %w", err)
 		}
 		fr.scratch = Frame{Command: CmdWaste}
 		return &fr.scratch, nil, nil
@@ -381,7 +519,7 @@ func (fr *FrameReader) readFramePooled() (*Frame, *[]byte, error) {
 
 	if cmd == CmdPSH {
 		bufp, payload := getRecvPayloadBuf(dataLen)
-		if _, err := io.ReadFull(fr.r, payload); err != nil {
+		if err := fr.readExact(payload); err != nil {
 			putRecvPayloadBuf(bufp)
 			return nil, nil, fmt.Errorf("tsunami: read frame data: %w", err)
 		}
@@ -391,7 +529,7 @@ func (fr *FrameReader) readFramePooled() (*Frame, *[]byte, error) {
 
 	if dataLen <= len(fr.ctrlBuf) {
 		data := fr.ctrlBuf[:dataLen]
-		if _, err := io.ReadFull(fr.r, data); err != nil {
+		if err := fr.readExact(data); err != nil {
 			return nil, nil, fmt.Errorf("tsunami: read frame data: %w", err)
 		}
 		fr.scratch = Frame{Command: cmd, StreamID: streamID, Data: data}
@@ -399,7 +537,7 @@ func (fr *FrameReader) readFramePooled() (*Frame, *[]byte, error) {
 	}
 
 	data := make([]byte, dataLen)
-	if _, err := io.ReadFull(fr.r, data); err != nil {
+	if err := fr.readExact(data); err != nil {
 		return nil, nil, fmt.Errorf("tsunami: read frame data: %w", err)
 	}
 	fr.scratch = Frame{Command: cmd, StreamID: streamID, Data: data}

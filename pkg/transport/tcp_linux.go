@@ -44,6 +44,13 @@ func applyTCPBuffers(conn *net.TCPConn, cfg *TCPConfig) error {
 				warnings = append(warnings, "recv: "+warning)
 			}
 		}
+		if cfg.ForceBBR {
+			if e := unix.SetsockoptString(int(fd), unix.IPPROTO_TCP, unix.TCP_CONGESTION, "bbr"); e != nil {
+				bbrWarnOnce.Do(func() {
+					log.Printf("tsunami: failed to set BBR: %v (falling back to system default)", e)
+				})
+			}
+		}
 	})
 	if controlErr != nil {
 		return controlErr
@@ -89,25 +96,4 @@ func readLinuxSysctlInt(path string) (int, error) {
 	sysctlIntCache[path] = v
 	sysctlCacheMu.Unlock()
 	return v, nil
-}
-
-// applyLinuxTCPOptions applies Linux-specific TCP tuning: BBR congestion control.
-// Buffer sizes are set cross-platform in ApplyTCPOptions via Go's net API.
-func applyLinuxTCPOptions(conn *net.TCPConn, cfg *TCPConfig) error {
-	if !cfg.ForceBBR {
-		return nil
-	}
-
-	rawConn, err := conn.SyscallConn()
-	if err != nil {
-		return fmt.Errorf("get syscall conn: %w", err)
-	}
-
-	return rawConn.Control(func(fd uintptr) {
-		if e := unix.SetsockoptString(int(fd), unix.IPPROTO_TCP, unix.TCP_CONGESTION, "bbr"); e != nil {
-			bbrWarnOnce.Do(func() {
-				log.Printf("tsunami: failed to set BBR: %v (falling back to system default)", e)
-			})
-		}
-	})
 }

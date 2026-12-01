@@ -15,10 +15,10 @@ import (
 // HTTPServerConn adapts an HTTP request/response pair into a net.Conn with real
 // ResponseController deadlines and immediate flushing (avoiding bufio 4096-byte stalls).
 type HTTPServerConn struct {
-	body    io.ReadCloser
-	writer  http.ResponseWriter
-	flusher http.Flusher
-	rc      *http.ResponseController
+	body     io.ReadCloser
+	writer   http.ResponseWriter
+	rc       *http.ResponseController
+	flushErr func() error
 
 	remote net.Addr
 	local  net.Addr
@@ -31,13 +31,22 @@ type HTTPServerConn struct {
 // NewHTTPServerConn returns a net.Conn backed by r.Body and w.
 func NewHTTPServerConn(w http.ResponseWriter, r *http.Request) *HTTPServerConn {
 	flusher, _ := w.(http.Flusher)
+	rc := http.NewResponseController(w)
+	var flushErr func() error
+	if fe, ok := w.(interface{ FlushError() error }); ok {
+		flushErr = fe.FlushError
+	} else if rc != nil {
+		flushErr = rc.Flush
+	} else if flusher != nil {
+		flushErr = func() error { flusher.Flush(); return nil }
+	}
 	return &HTTPServerConn{
-		body:    r.Body,
-		writer:  w,
-		flusher: flusher,
-		rc:      http.NewResponseController(w),
-		remote:  addrString(r.RemoteAddr),
-		local:   addrString(r.Host),
+		body:     r.Body,
+		writer:   w,
+		rc:       rc,
+		flushErr: flushErr,
+		remote:   addrString(r.RemoteAddr),
+		local:    addrString(r.Host),
 	}
 }
 
@@ -57,13 +66,9 @@ func (c *HTTPServerConn) Write(p []byte) (int, error) {
 
 	c.writing.Store(true)
 	n, err := c.writer.Write(p)
-	if n > 0 {
-		if c.rc != nil {
-			if fErr := c.rc.Flush(); err == nil && fErr != nil && !errors.Is(fErr, http.ErrNotSupported) {
-				err = fErr
-			}
-		} else if c.flusher != nil {
-			c.flusher.Flush()
+	if n > 0 && c.flushErr != nil {
+		if fErr := c.flushErr(); err == nil && fErr != nil && !errors.Is(fErr, http.ErrNotSupported) {
+			err = fErr
 		}
 	}
 	c.writing.Store(false)
@@ -85,7 +90,7 @@ func (c *HTTPServerConn) Close() error {
 	// Wait for any in-flight ResponseWriter.Write/Flush to finish and clear writer refs.
 	c.writeMu.Lock()
 	c.writer = nil
-	c.flusher = nil
+	c.flushErr = nil
 	c.writeMu.Unlock()
 	return err
 }
@@ -476,12 +481,74 @@ func addrString(s string) net.Addr {
 	return simpleAddr(s)
 }
 
+const (
+	pipePoolTier64K  = 64 << 10
+	pipePoolTier256K = 256 << 10
+	pipePoolTier1M   = 1 << 20
+)
+
+var (
+	bufferedPipePool64K = sync.Pool{
+		New: func() any {
+			b := make([]byte, pipePoolTier64K)
+			return &b
+		},
+	}
+	bufferedPipePool256K = sync.Pool{
+		New: func() any {
+			b := make([]byte, pipePoolTier256K)
+			return &b
+		},
+	}
+	bufferedPipePool1M = sync.Pool{
+		New: func() any {
+			b := make([]byte, pipePoolTier1M)
+			return &b
+		},
+	}
+)
+
+func getPipeBuf(minCap int) (*[]byte, []byte) {
+	switch {
+	case minCap <= pipePoolTier64K:
+		bp := bufferedPipePool64K.Get().(*[]byte)
+		return bp, (*bp)[:pipePoolTier64K]
+	case minCap <= pipePoolTier256K:
+		bp := bufferedPipePool256K.Get().(*[]byte)
+		return bp, (*bp)[:pipePoolTier256K]
+	case minCap <= pipePoolTier1M:
+		bp := bufferedPipePool1M.Get().(*[]byte)
+		return bp, (*bp)[:pipePoolTier1M]
+	default:
+		return nil, make([]byte, minCap)
+	}
+}
+
+func putPipeBuf(bp *[]byte) {
+	if bp == nil {
+		return
+	}
+	switch cap(*bp) {
+	case pipePoolTier64K:
+		*bp = (*bp)[:pipePoolTier64K]
+		bufferedPipePool64K.Put(bp)
+	case pipePoolTier256K:
+		*bp = (*bp)[:pipePoolTier256K]
+		bufferedPipePool256K.Put(bp)
+	case pipePoolTier1M:
+		*bp = (*bp)[:pipePoolTier1M]
+		bufferedPipePool1M.Put(bp)
+	}
+}
+
 type bufferedPipe struct {
 	mu           sync.Mutex
+	bufp         *[]byte
 	buf          []byte
 	head         int
 	size         int
 	maxBytes     int
+	readWaiting  bool
 	spaceWaiters int
 	rClosed      bool
 	rErr         error
@@ -528,10 +595,12 @@ func (r *BufferedPipeReader) Read(dst []byte) (int, error) {
 	for {
 		p.mu.Lock()
 		if p.rClosed {
+			p.readWaiting = false
 			p.mu.Unlock()
 			return 0, io.ErrClosedPipe
 		}
 		if p.size > 0 {
+			p.readWaiting = false
 			wasFull := p.size >= p.maxBytes
 			n := len(dst)
 			if n > p.size {
@@ -547,12 +616,23 @@ func (r *BufferedPipeReader) Read(dst []byte) (int, error) {
 			}
 			p.head = (p.head + n) % len(p.buf)
 			p.size -= n
+			var releaseBufp *[]byte
 			if p.size == 0 {
 				p.head = 0
+				// Release large buffers back to pool when drained so idle h2-stream
+				// sessions do not permanently pin 1 MiB.
+				if len(p.buf) >= pipePoolTier256K {
+					releaseBufp = p.bufp
+					p.bufp = nil
+					p.buf = nil
+				}
 			}
 			notifySpace := wasFull || p.spaceWaiters > 0
 			p.mu.Unlock()
 
+			if releaseBufp != nil {
+				putPipeBuf(releaseBufp)
+			}
 			if notifySpace {
 				select {
 				case p.spaceNotify <- struct{}{}:
@@ -566,9 +646,11 @@ func (r *BufferedPipeReader) Read(dst []byte) (int, error) {
 			if err == nil {
 				err = io.EOF
 			}
+			p.readWaiting = false
 			p.mu.Unlock()
 			return 0, err
 		}
+		p.readWaiting = true
 		p.mu.Unlock()
 
 		select {
@@ -585,6 +667,7 @@ func (r *BufferedPipeReader) Close() error {
 
 func (r *BufferedPipeReader) CloseWithError(err error) error {
 	p := r.p
+	var releaseBufp *[]byte
 	p.mu.Lock()
 	if !p.rClosed {
 		p.rClosed = true
@@ -592,11 +675,16 @@ func (r *BufferedPipeReader) CloseWithError(err error) error {
 			err = io.ErrClosedPipe
 		}
 		p.rErr = err
+		releaseBufp = p.bufp
+		p.bufp = nil
 		p.buf = nil
 		p.head = 0
 		p.size = 0
 	}
 	p.mu.Unlock()
+	if releaseBufp != nil {
+		putPipeBuf(releaseBufp)
+	}
 	p.rCloseOnce.Do(func() {
 		close(p.rClosedCh)
 	})
@@ -656,16 +744,16 @@ func (w *BufferedPipeWriter) Write(src []byte) (int, error) {
 				return off, io.ErrClosedPipe
 			}
 		}
-		wasEmpty := p.size == 0
 		chunk := len(src) - off
 		if chunk > avail {
 			chunk = avail
 		}
 		need := p.size + chunk
+		var oldBufp *[]byte
 		if need > len(p.buf) {
 			newCap := len(p.buf) * 2
-			if newCap < 64<<10 {
-				newCap = 64 << 10
+			if newCap < pipePoolTier64K {
+				newCap = pipePoolTier64K
 			}
 			for newCap < need {
 				newCap *= 2
@@ -673,7 +761,10 @@ func (w *BufferedPipeWriter) Write(src []byte) (int, error) {
 			if newCap > p.maxBytes {
 				newCap = p.maxBytes
 			}
-			newBuf := make([]byte, newCap)
+			newBufp, newBuf := getPipeBuf(newCap)
+			if len(newBuf) > p.maxBytes {
+				newBuf = newBuf[:p.maxBytes]
+			}
 			if p.size > 0 {
 				first := len(p.buf) - p.head
 				if first > p.size {
@@ -684,6 +775,8 @@ func (w *BufferedPipeWriter) Write(src []byte) (int, error) {
 					copy(newBuf[first:], p.buf[:p.size-first])
 				}
 			}
+			oldBufp = p.bufp
+			p.bufp = newBufp
 			p.buf = newBuf
 			p.head = 0
 		}
@@ -692,15 +785,20 @@ func (w *BufferedPipeWriter) Write(src []byte) (int, error) {
 		if first > chunk {
 			first = chunk
 		}
-		copy(p.buf[tail:], src[off : off+first])
+		copy(p.buf[tail:], src[off:off+first])
 		if first < chunk {
-			copy(p.buf, src[off+first : off+chunk])
+			copy(p.buf, src[off+first:off+chunk])
 		}
 		p.size += chunk
 		off += chunk
+		notifyRead := p.readWaiting
+		p.readWaiting = false
 		p.mu.Unlock()
 
-		if wasEmpty {
+		if oldBufp != nil {
+			putPipeBuf(oldBufp)
+		}
+		if notifyRead {
 			select {
 			case p.readNotify <- struct{}{}:
 			default:

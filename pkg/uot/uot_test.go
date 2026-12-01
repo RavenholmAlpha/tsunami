@@ -241,3 +241,96 @@ func TestRelayShortNATTimeoutStaysAliveUnderTraffic(t *testing.T) {
 		t.Fatal("Relay.Run did not exit promptly after EOF")
 	}
 }
+
+func TestRelayMultiPacketBurstAndIPCacheAcrossPorts(t *testing.T) {
+	echo1, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo1.Close()
+	echo2, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo2.Close()
+
+	serveEcho := func(c *net.UDPConn) {
+		buf := make([]byte, 4096)
+		for {
+			n, addr, rErr := c.ReadFromUDP(buf)
+			if rErr != nil {
+				return
+			}
+			_, _ = c.WriteToUDP(buf[:n], addr)
+		}
+	}
+	go serveEcho(echo1)
+	go serveEcho(echo2)
+
+	port1 := uint16(echo1.LocalAddr().(*net.UDPAddr).Port)
+	port2 := uint16(echo2.LocalAddr().(*net.UDPAddr).Port)
+
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+
+	var resolveCalls atomic.Int32
+	relay := NewRelay(&duplexStreamForTest{r: c2sR, w: s2cW}, func(target string) (*net.UDPAddr, error) {
+		resolveCalls.Add(1)
+		return net.ResolveUDPAddr("udp", target)
+	})
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- relay.Run()
+	}()
+
+	// Pack 6 packets across two different ports on 127.0.0.1 into ONE write to
+	// exercise zero-copy Peek bursting and IP-keyed resolve cache reuse across ports.
+	var burst bytes.Buffer
+	for i := 0; i < 6; i++ {
+		p := port1
+		if i%2 == 1 {
+			p = port2
+		}
+		burst.WriteByte(protocol.AtypIPv4)
+		burst.Write([]byte{127, 0, 0, 1})
+		_ = binary.Write(&burst, binary.BigEndian, p)
+		_ = binary.Write(&burst, binary.BigEndian, uint16(4))
+		burst.Write([]byte{'m', 's', 'g', byte('0' + i)})
+	}
+
+	writeDone := make(chan error, 1)
+	go func() {
+		_, wErr := c2sW.Write(burst.Bytes())
+		writeDone <- wErr
+	}()
+
+	seen := make(map[string]bool)
+	resp := make([]byte, 9+4)
+	for i := 0; i < 6; i++ {
+		if _, err := io.ReadFull(s2cR, resp); err != nil {
+			t.Fatalf("read burst resp %d: %v", i, err)
+		}
+		seen[string(resp[9:])] = true
+	}
+	if err := <-writeDone; err != nil {
+		t.Fatalf("write burst: %v", err)
+	}
+	if len(seen) != 6 {
+		t.Fatalf("expected 6 distinct replies, got %d (%v)", len(seen), seen)
+	}
+	if got := resolveCalls.Load(); got != 1 {
+		t.Fatalf("resolve calls = %d, want 1 (same IP cached across ports)", got)
+	}
+
+	_ = c2sW.Close()
+	_ = s2cR.Close()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("Relay.Run returned error: %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("Relay.Run did not exit promptly")
+	}
+}

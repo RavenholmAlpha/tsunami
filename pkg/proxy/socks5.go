@@ -139,60 +139,42 @@ func (s *SOCKS5Server) handleConn(conn net.Conn) {
 	}
 
 	atyp := reqHeader[3]
-	var targetAddr string
+	var rawTarget [260]byte
+	rawTarget[0] = atyp
+	var addrData []byte
 
 	switch atyp {
-	case 0x01: // IPv4
-		var addr [4]byte
-		if _, err := io.ReadFull(br, addr[:]); err != nil {
+	case 0x01: // IPv4 (4B IP + 2B port)
+		if _, err := io.ReadFull(br, rawTarget[1:7]); err != nil {
 			return
 		}
-		var port [2]byte
-		if _, err := io.ReadFull(br, port[:]); err != nil {
-			return
-		}
-		p := binary.BigEndian.Uint16(port[:])
-		targetAddr = fmt.Sprintf("%d.%d.%d.%d:%d", addr[0], addr[1], addr[2], addr[3], p)
+		addrData = rawTarget[:7]
 
-	case 0x03: // Domain
-		var domainLen [1]byte
-		if _, err := io.ReadFull(br, domainLen[:]); err != nil {
+	case 0x03: // Domain (1B len + domain + 2B port)
+		if _, err := io.ReadFull(br, rawTarget[1:2]); err != nil {
 			return
 		}
-		var domainBuf [256]byte
-		domain := domainBuf[:domainLen[0]]
-		if _, err := io.ReadFull(br, domain); err != nil {
+		dlen := int(rawTarget[1])
+		if _, err := io.ReadFull(br, rawTarget[2:2+dlen+2]); err != nil {
 			return
 		}
-		var port [2]byte
-		if _, err := io.ReadFull(br, port[:]); err != nil {
-			return
-		}
-		p := binary.BigEndian.Uint16(port[:])
-		targetAddr = fmt.Sprintf("%s:%d", string(domain), p)
+		addrData = rawTarget[:2+dlen+2]
 
-	case 0x04: // IPv6
-		var addr [16]byte
-		if _, err := io.ReadFull(br, addr[:]); err != nil {
+	case 0x04: // IPv6 (16B IP + 2B port)
+		if _, err := io.ReadFull(br, rawTarget[1:19]); err != nil {
 			return
 		}
-		var port [2]byte
-		if _, err := io.ReadFull(br, port[:]); err != nil {
-			return
-		}
-		p := binary.BigEndian.Uint16(port[:])
-		ip := net.IP(addr[:])
-		targetAddr = fmt.Sprintf("[%s]:%d", ip.String(), p)
+		addrData = rawTarget[:19]
 
 	default:
 		conn.Write([]byte{0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
 
-	// 4. Open TSUNAMI stream to target
-	stream, err := s.client.OpenStream(targetAddr)
+	// 4. Open TSUNAMI stream directly from raw SOCKS5 target bytes
+	stream, err := s.client.OpenStreamRawTarget(addrData)
 	if err != nil {
-		log.Printf("socks5: open stream to %s: %v", targetAddr, err)
+		log.Printf("socks5: open stream to %s: %v", formatRawSocksAddr(addrData), err)
 		// Reply with general failure
 		conn.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
@@ -209,26 +191,43 @@ func (s *SOCKS5Server) handleConn(conn net.Conn) {
 		src = io.MultiReader(io.LimitReader(br, int64(br.Buffered())), conn)
 	}
 
-	// 6. Bidirectional relay: SOCKS client ←→ TSUNAMI stream
-	var wg sync.WaitGroup
-	wg.Add(2)
-
+	// 6. Bidirectional relay: Stream → SOCKS uses Stream.WriteTo (zero-copy +
+	// writev) on a helper goroutine while SOCKS → Stream runs inline.
+	downDone := make(chan struct{})
 	go func() {
-		defer wg.Done()
-		_, _ = protocol.CopyToStream(stream, src)
-		stream.Close()
-	}()
-
-	go func() {
-		defer wg.Done()
-		bufp := protocol.RelayBufPool.Get().(*[]byte)
-		io.CopyBuffer(conn, stream, *bufp)
-		protocol.RelayBufPool.Put(bufp)
+		defer close(downDone)
+		_, _ = io.Copy(conn, stream)
 		if tc, ok := conn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	}()
 
-	wg.Wait()
+	_, _ = protocol.CopyToStream(stream, src)
+	_ = stream.Close()
+
+	<-downDone
+}
+
+func formatRawSocksAddr(raw []byte) string {
+	if len(raw) < 7 {
+		return "<invalid>"
+	}
+	switch raw[0] {
+	case 0x01:
+		return fmt.Sprintf("%d.%d.%d.%d:%d", raw[1], raw[2], raw[3], raw[4], binary.BigEndian.Uint16(raw[5:7]))
+	case 0x03:
+		dlen := int(raw[1])
+		if len(raw) < 2+dlen+2 {
+			return "<invalid>"
+		}
+		return fmt.Sprintf("%s:%d", string(raw[2:2+dlen]), binary.BigEndian.Uint16(raw[2+dlen:2+dlen+2]))
+	case 0x04:
+		if len(raw) < 19 {
+			return "<invalid>"
+		}
+		return fmt.Sprintf("[%s]:%d", net.IP(raw[1:17]).String(), binary.BigEndian.Uint16(raw[17:19]))
+	default:
+		return "<unknown>"
+	}
 }

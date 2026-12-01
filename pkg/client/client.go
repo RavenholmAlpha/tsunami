@@ -11,9 +11,11 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -81,7 +83,7 @@ type Client struct {
 	passwordHash  [protocol.AuthHashLen]byte
 
 	mu     sync.Mutex
-	closed bool
+	closed atomic.Bool
 }
 
 // New creates a new TSUNAMI client.
@@ -120,18 +122,31 @@ func New(config Config) (*Client, error) {
 // If an existing pooled session has silently died (e.g., network switch or
 // blackhole), it is evicted and a fresh session is dialed transparently once.
 func (c *Client) OpenStream(target string) (*protocol.Stream, error) {
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
+	if c.closed.Load() {
 		return nil, fmt.Errorf("tsunami: client is closed")
 	}
-	c.mu.Unlock()
 
 	addrData, err := encodeSocksAddr(target)
 	if err != nil {
 		return nil, fmt.Errorf("tsunami: encode address: %w", err)
 	}
+	return c.openStreamWithEncodedTarget(addrData)
+}
 
+// OpenStreamRawTarget opens a new proxy stream using pre-encoded SOCKS5 target
+// address bytes (ATYP + ADDR + PORT), avoiding decode/string/re-encode overhead
+// when forwarding from a SOCKS5 proxy.
+func (c *Client) OpenStreamRawTarget(rawAddr []byte) (*protocol.Stream, error) {
+	if c.closed.Load() {
+		return nil, fmt.Errorf("tsunami: client is closed")
+	}
+	if len(rawAddr) < 7 {
+		return nil, fmt.Errorf("tsunami: invalid raw target address length %d", len(rawAddr))
+	}
+	return c.openStreamWithEncodedTarget(rawAddr)
+}
+
+func (c *Client) openStreamWithEncodedTarget(addrData []byte) (*protocol.Stream, error) {
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		session, err := c.surgeCtrl.GetSession()
@@ -162,13 +177,9 @@ func (c *Client) OpenUDPStream() (*protocol.Stream, error) {
 
 // Close shuts down the client and all connections.
 func (c *Client) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.closed {
+	if !c.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	c.closed = true
 
 	c.surgeCtrl.Stop()
 	c.pool.Close()
@@ -260,6 +271,7 @@ func (c *Client) newFrontingH2ClientConn(tlsConn net.Conn) (*http2.ClientConn, f
 	if err != nil {
 		return nil, nil, err
 	}
+	h2Transport.StrictMaxConcurrentStreams = true
 	cc, err := h2Transport.NewClientConn(tlsConn)
 	if err != nil {
 		h2Transport.CloseIdleConnections()
@@ -572,6 +584,7 @@ func bindClientPadding(session *protocol.Session, pw *padding.Writer) {
 	session.SetPaddingPSHPreframedWriteFn(pw.WritePSHPreframed)
 	session.SetPaddingSYNTargetWriteFn(pw.WriteSYNWithTarget)
 	session.SetPaddingCoalesceFns(pw.CanCoalescePSH, pw.WriteRaw)
+	session.SetPaddingFastRawFn(pw.SchemeGen, pw.WriteRawUnlocked)
 	session.SetOnStreamClosed(func(id uint32) {
 		pw.ForgetStream(id)
 	})
@@ -618,21 +631,22 @@ func encodeSocksAddr(target string) ([]byte, error) {
 		return nil, fmt.Errorf("invalid target port %q", portStr)
 	}
 
-	// Try parsing as IP first
-	if ip := net.ParseIP(host); ip != nil {
-		if ip4 := ip.To4(); ip4 != nil {
-			// IPv4
+	// Try parsing as IP first without net.ParseIP heap allocation.
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap()
+		if addr.Is4() {
+			ip4 := addr.As4()
 			buf := make([]byte, 1+4+2)
 			buf[0] = protocol.AtypIPv4
-			copy(buf[1:5], ip4)
+			copy(buf[1:5], ip4[:])
 			buf[5] = byte(port >> 8)
 			buf[6] = byte(port)
 			return buf, nil
 		}
-		// IPv6
+		ip16 := addr.As16()
 		buf := make([]byte, 1+16+2)
 		buf[0] = protocol.AtypIPv6
-		copy(buf[1:17], ip.To16())
+		copy(buf[1:17], ip16[:])
 		buf[17] = byte(port >> 8)
 		buf[18] = byte(port)
 		return buf, nil

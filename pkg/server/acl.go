@@ -14,18 +14,23 @@ import (
 
 const (
 	targetDNSCacheTTL        = 30 * time.Second
+	targetDNSNegCacheTTL     = 3 * time.Second
 	maxTargetDNSCacheEntries = 2048
+	maxDNSEvictProbe         = 64
 )
 
 type cachedDNSResult struct {
-	addrs      []netip.Addr
+	addrs      []netip.Addr // unmapped and v4/v6 interleaved
+	hasPrivate bool         // precomputed private-address flag across addrs
+	err        error        // non-nil for short-TTL negative cache entries
 	expireAtNs int64
 }
 
 type dnsInflightCall struct {
-	done  chan struct{}
-	addrs []netip.Addr
-	err   error
+	done       chan struct{}
+	addrs      []netip.Addr
+	hasPrivate bool
+	err        error
 }
 
 type targetDNSCache struct {
@@ -39,12 +44,12 @@ var globalTargetDNSCache = &targetDNSCache{
 	inflight: make(map[string]*dnsInflightCall),
 }
 
-func (c *targetDNSCache) lookup(ctx context.Context, host string) ([]netip.Addr, error) {
+func (c *targetDNSCache) lookup(ctx context.Context, host string) ([]netip.Addr, bool, error) {
 	nowNs := time.Now().UnixNano()
 	c.mu.RLock()
 	if cached, ok := c.entries[host]; ok && nowNs < cached.expireAtNs {
 		c.mu.RUnlock()
-		return cached.addrs, nil
+		return cached.addrs, cached.hasPrivate, cached.err
 	}
 	c.mu.RUnlock()
 
@@ -52,7 +57,7 @@ func (c *targetDNSCache) lookup(ctx context.Context, host string) ([]netip.Addr,
 	if cached, ok := c.entries[host]; ok {
 		if nowNs < cached.expireAtNs {
 			c.mu.Unlock()
-			return cached.addrs, nil
+			return cached.addrs, cached.hasPrivate, cached.err
 		}
 		delete(c.entries, host)
 	}
@@ -60,9 +65,9 @@ func (c *targetDNSCache) lookup(ctx context.Context, host string) ([]netip.Addr,
 		c.mu.Unlock()
 		select {
 		case <-call.done:
-			return call.addrs, call.err
+			return call.addrs, call.hasPrivate, call.err
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		}
 	}
 	call := &dnsInflightCall{done: make(chan struct{})}
@@ -73,27 +78,45 @@ func (c *targetDNSCache) lookup(ctx context.Context, host string) ([]netip.Addr,
 	addrs, err := net.DefaultResolver.LookupNetIP(lookupCtx, "ip", host)
 	cancel()
 
+	cacheNegative := false
 	if err != nil {
 		call.err = fmt.Errorf("resolve %q: %w", host, err)
+		cacheNegative = !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled)
 	} else if len(addrs) == 0 {
 		call.err = fmt.Errorf("resolve %q: no addresses", host)
+		cacheNegative = true
 	} else {
 		res := make([]netip.Addr, 0, len(addrs))
+		hasPriv := false
 		for _, a := range addrs {
-			res = append(res, a.Unmap())
+			u := a.Unmap()
+			if !hasPriv && isPrivateAddr(u) {
+				hasPriv = true
+			}
+			res = append(res, u)
 		}
-		call.addrs = res
+		call.addrs = interleaveAddresses(res)
+		call.hasPrivate = hasPriv
 	}
 
 	c.mu.Lock()
 	delete(c.inflight, host)
-	if call.err == nil && len(call.addrs) > 0 {
-		expireNs := time.Now().Add(targetDNSCacheTTL).UnixNano()
+	if (call.err == nil && len(call.addrs) > 0) || cacheNegative {
+		curNow := time.Now()
+		curNs := curNow.UnixNano()
+		ttl := targetDNSCacheTTL
+		if call.err != nil {
+			ttl = targetDNSNegCacheTTL
+		}
 		if len(c.entries) >= maxTargetDNSCacheEntries {
-			curNs := time.Now().UnixNano()
+			probed := 0
 			for k, v := range c.entries {
 				if curNs >= v.expireAtNs {
 					delete(c.entries, k)
+				}
+				probed++
+				if probed >= maxDNSEvictProbe {
+					break
 				}
 			}
 			if len(c.entries) >= maxTargetDNSCacheEntries {
@@ -103,46 +126,56 @@ func (c *targetDNSCache) lookup(ctx context.Context, host string) ([]netip.Addr,
 				}
 			}
 		}
-		c.entries[host] = cachedDNSResult{addrs: call.addrs, expireAtNs: expireNs}
+		c.entries[host] = cachedDNSResult{
+			addrs:      call.addrs,
+			hasPrivate: call.hasPrivate,
+			err:        call.err,
+			expireAtNs: curNow.Add(ttl).UnixNano(),
+		}
 	}
 	close(call.done)
 	c.mu.Unlock()
 
 	if ctxErr := ctx.Err(); ctxErr != nil && call.err != nil {
-		return nil, ctxErr
+		return nil, false, ctxErr
 	}
-	return call.addrs, call.err
+	return call.addrs, call.hasPrivate, call.err
 }
 
 // errBlockedTarget is returned when a destination is rejected by the
 // private/reserved address policy.
 var errBlockedTarget = errors.New("tsunami: destination blocked by private-address policy")
 
-// privatePrefixes covers loopback, RFC1918, link-local, CGNAT, benchmarking,
-// documentation, multicast and reserved space. CGNAT matters in practice
-// because several cloud metadata services live in 100.64.0.0/10.
-var privatePrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("10.0.0.0/8"),
-	netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("127.0.0.0/8"),
-	netip.MustParsePrefix("169.254.0.0/16"),
-	netip.MustParsePrefix("172.16.0.0/12"),
-	netip.MustParsePrefix("192.0.0.0/24"),
-	netip.MustParsePrefix("192.0.2.0/24"),
-	netip.MustParsePrefix("192.168.0.0/16"),
-	netip.MustParsePrefix("198.18.0.0/15"),
-	netip.MustParsePrefix("198.51.100.0/24"),
-	netip.MustParsePrefix("203.0.113.0/24"),
-	netip.MustParsePrefix("224.0.0.0/4"),
-	netip.MustParsePrefix("240.0.0.0/4"),
-	netip.MustParsePrefix("::/128"),
-	netip.MustParsePrefix("::1/128"),
-	netip.MustParsePrefix("fc00::/7"),
-	netip.MustParsePrefix("fe80::/10"),
-	netip.MustParsePrefix("2001:db8::/32"),
-	netip.MustParsePrefix("ff00::/8"),
-}
+// privateV4Prefixes and privateV6Prefixes cover loopback, RFC1918, link-local,
+// CGNAT, benchmarking, documentation, multicast and reserved space. CGNAT
+// matters in practice because several cloud metadata services live in
+// 100.64.0.0/10. Splitting by family halves prefix checks per address.
+var (
+	privateV4Prefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("192.0.2.0/24"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("198.51.100.0/24"),
+		netip.MustParsePrefix("203.0.113.0/24"),
+		netip.MustParsePrefix("224.0.0.0/4"),
+		netip.MustParsePrefix("240.0.0.0/4"),
+	}
+	privateV6Prefixes = []netip.Prefix{
+		netip.MustParsePrefix("::/128"),
+		netip.MustParsePrefix("::1/128"),
+		netip.MustParsePrefix("fc00::/7"),
+		netip.MustParsePrefix("fe80::/10"),
+		netip.MustParsePrefix("2001:db8::/32"),
+		netip.MustParsePrefix("ff00::/8"),
+	}
+)
 
 // isPrivateAddr reports whether addr is private, reserved, link-local, or
 // carries an IPv6 zone (zones can address link-local scopes by interface).
@@ -154,7 +187,15 @@ func isPrivateAddr(addr netip.Addr) bool {
 	if addr.Zone() != "" {
 		return true
 	}
-	for _, prefix := range privatePrefixes {
+	if addr.Is4() {
+		for _, prefix := range privateV4Prefixes {
+			if prefix.Contains(addr) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, prefix := range privateV6Prefixes {
 		if prefix.Contains(addr) {
 			return true
 		}
@@ -239,12 +280,25 @@ func resolveTargetIPs(ctx context.Context, host string) ([]netip.Addr, error) {
 		}
 		return []netip.Addr{addr.Unmap()}, nil
 	}
-	return globalTargetDNSCache.lookup(ctx, key)
+	addrs, _, err := globalTargetDNSCache.lookup(ctx, key)
+	return addrs, err
 }
 
 const (
 	targetDialTimeout  = 10 * time.Second
 	happyEyeballsDelay = 250 * time.Millisecond
+)
+
+var (
+	targetNetDialer = &net.Dialer{
+		Timeout:   targetDialTimeout,
+		KeepAlive: 30 * time.Second,
+	}
+	targetFallbackDialer = &net.Dialer{
+		Timeout:       targetDialTimeout,
+		KeepAlive:     30 * time.Second,
+		FallbackDelay: happyEyeballsDelay,
+	}
 )
 
 // dialTarget connects to target while enforcing the private-address policy.
@@ -254,44 +308,37 @@ const (
 // so a DNS-rebinding domain cannot pass the check as public and then resolve to
 // an internal address inside net.Dial.
 func (s *Server) dialTarget(ctx context.Context, target string) (net.Conn, error) {
-	if s.config.AllowAll {
-		host, port, err := splitTarget(target)
-		if err != nil {
-			dialer := &net.Dialer{
-				Timeout:       targetDialTimeout,
-				KeepAlive:     30 * time.Second,
-				FallbackDelay: happyEyeballsDelay,
-			}
-			return dialer.DialContext(ctx, "tcp", target)
-		}
-		addresses, err := resolveTargetIPs(ctx, host)
-		if err != nil {
-			return nil, err
-		}
-		if len(addresses) == 1 {
-			dialer := &net.Dialer{Timeout: targetDialTimeout, KeepAlive: 30 * time.Second}
-			return dialer.DialContext(ctx, "tcp", net.JoinHostPort(addresses[0].String(), port))
-		}
-		return dialHappyEyeballs(ctx, interleaveAddresses(addresses), port, happyEyeballsDelay, targetDialTimeout)
-	}
 	host, port, err := splitTarget(target)
 	if err != nil {
+		if s.config.AllowAll {
+			return targetFallbackDialer.DialContext(ctx, "tcp", target)
+		}
 		return nil, err
 	}
-	addresses, err := resolveTargetIPs(ctx, host)
+
+	key := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if addr, parseErr := netip.ParseAddr(key); parseErr == nil {
+		if addr.Zone() != "" {
+			return nil, errBlockedTarget
+		}
+		addr = addr.Unmap()
+		if !s.config.AllowAll && isPrivateAddr(addr) {
+			return nil, errBlockedTarget
+		}
+		return targetNetDialer.DialContext(ctx, "tcp", net.JoinHostPort(addr.String(), port))
+	}
+
+	addresses, hasPrivate, err := globalTargetDNSCache.lookup(ctx, key)
 	if err != nil {
 		return nil, err
 	}
-	for _, addr := range addresses {
-		if isPrivateAddr(addr) {
-			return nil, errBlockedTarget
-		}
+	if !s.config.AllowAll && hasPrivate {
+		return nil, errBlockedTarget
 	}
 	if len(addresses) == 1 {
-		dialer := &net.Dialer{Timeout: targetDialTimeout, KeepAlive: 30 * time.Second}
-		return dialer.DialContext(ctx, "tcp", net.JoinHostPort(addresses[0].String(), port))
+		return targetNetDialer.DialContext(ctx, "tcp", net.JoinHostPort(addresses[0].String(), port))
 	}
-	return dialHappyEyeballs(ctx, interleaveAddresses(addresses), port, happyEyeballsDelay, targetDialTimeout)
+	return dialHappyEyeballs(ctx, addresses, port, happyEyeballsDelay, targetDialTimeout)
 }
 
 // interleaveAddresses alternates IPv4 and IPv6 candidates starting with IPv4
@@ -338,8 +385,11 @@ func dialHappyEyeballs(ctx context.Context, addrs []netip.Addr, port string, sta
 	defer cancel()
 
 	results := make(chan attemptResult, len(addrs))
+	dialer := targetNetDialer
+	if timeout != targetDialTimeout {
+		dialer = &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+	}
 	dialOne := func(addr netip.Addr) {
-		dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
 		conn, err := dialer.DialContext(dialCtx, "tcp", net.JoinHostPort(addr.String(), port))
 		results <- attemptResult{conn: conn, err: err}
 	}
@@ -426,17 +476,23 @@ func resolveUDPTarget(ctx context.Context, target string, allowAll bool) (*net.U
 	if err != nil {
 		return nil, fmt.Errorf("tsunami: invalid UDP target port %q", portText)
 	}
-	addresses, err := resolveTargetIPs(ctx, host)
+	key := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if addr, parseErr := netip.ParseAddr(key); parseErr == nil {
+		if addr.Zone() != "" {
+			return nil, errBlockedTarget
+		}
+		addr = addr.Unmap()
+		if !allowAll && isPrivateAddr(addr) {
+			return nil, errBlockedTarget
+		}
+		return &net.UDPAddr{IP: net.IP(addr.AsSlice()), Port: port}, nil
+	}
+	addresses, hasPrivate, err := globalTargetDNSCache.lookup(ctx, key)
 	if err != nil {
 		return nil, err
 	}
-	if !allowAll {
-		for _, addr := range addresses {
-			if isPrivateAddr(addr) {
-				return nil, errBlockedTarget
-			}
-		}
+	if !allowAll && hasPrivate {
+		return nil, errBlockedTarget
 	}
-	ordered := interleaveAddresses(addresses)
-	return &net.UDPAddr{IP: net.IP(ordered[0].AsSlice()), Port: port}, nil
+	return &net.UDPAddr{IP: net.IP(addresses[0].AsSlice()), Port: port}, nil
 }

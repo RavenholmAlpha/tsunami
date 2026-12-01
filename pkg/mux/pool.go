@@ -122,7 +122,7 @@ type heartbeatState struct {
 type Pool struct {
 	config     PoolConfig
 	sessions   []*protocol.Session
-	mu         sync.Mutex
+	mu         sync.RWMutex
 	createMu   sync.Mutex
 	seqCounter atomic.Uint64
 	rrCursor   atomic.Uint64
@@ -161,7 +161,7 @@ func NewPool(config PoolConfig, dialFn func() (*protocol.Session, error)) *Pool 
 // Strategy: prefer idle sessions (newest first), fall back to any non-closed
 // session for multiplexing, create new only if no sessions exist at all.
 func (p *Pool) GetOrCreateSession() (*protocol.Session, error) {
-	p.mu.Lock()
+	p.mu.RLock()
 
 	var bestIdle *protocol.Session
 	var bestAny *protocol.Session
@@ -180,7 +180,7 @@ func (p *Pool) GetOrCreateSession() (*protocol.Session, error) {
 		}
 	}
 
-	p.mu.Unlock()
+	p.mu.RUnlock()
 
 	// Prefer idle session for clean reuse
 	if bestIdle != nil {
@@ -195,14 +195,14 @@ func (p *Pool) GetOrCreateSession() (*protocol.Session, error) {
 	p.createMu.Lock()
 	defer p.createMu.Unlock()
 
-	p.mu.Lock()
+	p.mu.RLock()
 	for _, s := range p.sessions {
 		if !s.IsClosed() {
-			p.mu.Unlock()
+			p.mu.RUnlock()
 			return s, nil
 		}
 	}
-	p.mu.Unlock()
+	p.mu.RUnlock()
 
 	return p.createSession()
 }
@@ -211,15 +211,26 @@ func (p *Pool) GetOrCreateSession() (*protocol.Session, error) {
 // breaking ties in round-robin order so short concurrent streams spread evenly.
 // Used by Surge bonded mode for stream distribution.
 func (p *Pool) GetLeastLoadedSession() (*protocol.Session, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	best, _, _, _ := p.SelectAndStats()
+	if best != nil {
+		return best, nil
+	}
+	return nil, fmt.Errorf("tsunami: no available sessions in pool")
+}
 
+// SelectAndStats returns the least-loaded live session (with round-robin
+// tie-breaking) along with total active streams, live session count, and
+// in-flight dial count in a single RLock + single pass.
+func (p *Pool) SelectAndStats() (best *protocol.Session, activeStreams, sessionCount, dialingCount int) {
+	dialingCount = p.DialingCount()
+
+	p.mu.RLock()
 	n := len(p.sessions)
 	if n == 0 {
-		return nil, fmt.Errorf("tsunami: no available sessions in pool")
+		p.mu.RUnlock()
+		return nil, 0, 0, dialingCount
 	}
 
-	var best *protocol.Session
 	bestCount := int(^uint(0) >> 1) // max int
 	start := int(p.rrCursor.Add(1) % uint64(n))
 
@@ -228,18 +239,16 @@ func (p *Pool) GetLeastLoadedSession() (*protocol.Session, error) {
 		if s.IsClosed() {
 			continue
 		}
+		sessionCount++
 		count := s.ActiveStreamCount()
+		activeStreams += count
 		if count < bestCount {
 			best = s
 			bestCount = count
 		}
 	}
-
-	if best != nil {
-		return best, nil
-	}
-
-	return nil, fmt.Errorf("tsunami: no available sessions in pool")
+	p.mu.RUnlock()
+	return best, activeStreams, sessionCount, dialingCount
 }
 
 // DialingCount returns the number of session dials currently in flight.
@@ -310,8 +319,8 @@ func (p *Pool) AddSession(s *protocol.Session) {
 
 // SessionCount returns the number of active (non-closed) sessions.
 func (p *Pool) SessionCount() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 
 	count := 0
 	for _, s := range p.sessions {
@@ -324,8 +333,8 @@ func (p *Pool) SessionCount() int {
 
 // ActiveStreamCount returns the total number of active streams across all sessions.
 func (p *Pool) ActiveStreamCount() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 
 	total := 0
 	for _, s := range p.sessions {
@@ -383,21 +392,23 @@ func (p *Pool) cleanupIdle() {
 
 	p.mu.Lock()
 
-	// First pass: drop already-closed sessions and their keep-alive state.
-	live := make([]*protocol.Session, 0, len(p.sessions))
+	// First pass: drop already-closed sessions in place.
+	liveN := 0
 	for _, s := range p.sessions {
 		if s.IsClosed() {
 			delete(p.heartbeatState, s)
 			continue
 		}
-		live = append(live, s)
+		p.sessions[liveN] = s
+		liveN++
 	}
-	p.sessions = live
+	clear(p.sessions[liveN:])
+	p.sessions = p.sessions[:liveN]
 
 	idleCount := 0
-	candidates := make([]idleCandidate, 0, len(live))
+	var candidates []idleCandidate
 
-	for _, s := range live {
+	for _, s := range p.sessions {
 		if !s.IsIdle() {
 			continue
 		}
@@ -441,14 +452,16 @@ func (p *Pool) cleanupIdle() {
 		closeable--
 	}
 
-	remaining := make([]*protocol.Session, 0, len(live))
-	for _, s := range live {
+	remN := 0
+	for _, s := range p.sessions {
 		if _, ok := closing[s]; ok {
 			continue
 		}
-		remaining = append(remaining, s)
+		p.sessions[remN] = s
+		remN++
 	}
-	p.sessions = remaining
+	clear(p.sessions[remN:])
+	p.sessions = p.sessions[:remN]
 	p.mu.Unlock()
 
 	// Session.Close can write to the connection, so it must happen outside the
@@ -557,7 +570,7 @@ func (p *Pool) runHeartbeat(now time.Time) {
 
 	p.mu.Lock()
 
-	kept := make([]*protocol.Session, 0, len(p.sessions))
+	keptN := 0
 	for _, s := range p.sessions {
 		if s.IsClosed() {
 			delete(p.heartbeatState, s)
@@ -574,20 +587,24 @@ func (p *Pool) runHeartbeat(now time.Time) {
 		case heartbeatSend:
 			sends = append(sends, s)
 			p.heartbeatState[s] = next
-			kept = append(kept, s)
+			p.sessions[keptN] = s
+			keptN++
 		case heartbeatClose:
 			closes = append(closes, s)
 			delete(p.heartbeatState, s)
 		default:
 			p.heartbeatState[s] = next
-			kept = append(kept, s)
+			p.sessions[keptN] = s
+			keptN++
 		}
 	}
+	clear(p.sessions[keptN:])
+	p.sessions = p.sessions[:keptN]
 
-	// Drop keep-alive state for sessions that are no longer in the pool.
-	if len(p.heartbeatState) > 0 {
-		live := make(map[*protocol.Session]struct{}, len(kept))
-		for _, s := range kept {
+	// Drop orphaned keep-alive state only when the map holds extra entries.
+	if len(p.heartbeatState) > keptN {
+		live := make(map[*protocol.Session]struct{}, keptN)
+		for _, s := range p.sessions {
 			live[s] = struct{}{}
 		}
 		for s := range p.heartbeatState {
@@ -596,7 +613,6 @@ func (p *Pool) runHeartbeat(now time.Time) {
 			}
 		}
 	}
-	p.sessions = kept
 	p.mu.Unlock()
 
 	// Session writes/closes can block on the connection: never hold the pool
@@ -647,14 +663,16 @@ func (p *Pool) RemoveSession(target *protocol.Session) {
 		return
 	}
 	p.mu.Lock()
-	remaining := make([]*protocol.Session, 0, len(p.sessions))
+	remN := 0
 	for _, s := range p.sessions {
 		if s == target {
 			continue
 		}
-		remaining = append(remaining, s)
+		p.sessions[remN] = s
+		remN++
 	}
-	p.sessions = remaining
+	clear(p.sessions[remN:])
+	p.sessions = p.sessions[:remN]
 	delete(p.heartbeatState, target)
 	p.mu.Unlock()
 
@@ -676,8 +694,8 @@ func (p *Pool) CloseIdleSessions(idleDuration time.Duration, minKeep int) {
 		}
 	}
 
-	remaining := make([]*protocol.Session, 0, len(p.sessions))
-	closing := make([]*protocol.Session, 0)
+	remN := 0
+	var closing []*protocol.Session
 	for _, s := range p.sessions {
 		if s.IsClosed() {
 			delete(p.heartbeatState, s)
@@ -692,9 +710,11 @@ func (p *Pool) CloseIdleSessions(idleDuration time.Duration, minKeep int) {
 				continue
 			}
 		}
-		remaining = append(remaining, s)
+		p.sessions[remN] = s
+		remN++
 	}
-	p.sessions = remaining
+	clear(p.sessions[remN:])
+	p.sessions = p.sessions[:remN]
 	p.mu.Unlock()
 
 	for _, s := range closing {

@@ -26,7 +26,7 @@ type Session struct {
 	nextID             atomic.Uint32
 	activeStreams      atomic.Int32
 	lastRemoteStreamID uint32 // accessed only by the session event loop
-	maxStreams         int    // 0 disables the limit
+	maxStreams         atomic.Int32
 
 	// Session state
 	closed    atomic.Bool
@@ -43,14 +43,14 @@ type Session struct {
 	remoteStreamWindow int
 
 	// Write-side activity & stall tracking (cache-line separated from reader atomics).
-	idleSince    atomic.Int64 // stores UnixNano; 0 = not idle
-	lastActive   atomic.Int64 // stores UnixNano
-	writingSince atomic.Int64 // stores UnixNano while blocked in conn.Write; 0 = idle
-	_            [40]byte
+	idleSince  atomic.Int64  // stores UnixNano; 0 = not idle
+	lastSend   atomic.Int64  // stores UnixNano; written ONLY by TX paths
+	writeEpoch atomic.Uint64 // odd = inside conn.Write; even = idle (monotonic)
+	_          [40]byte
 
-	// Read-side activity tracking.
-	lastRecv atomic.Int64 // stores UnixNano; updated on any inbound frame
-	lastPong atomic.Int64 // stores UnixNano; updated on CmdHeartResponse
+	// Read-side activity tracking (written ONLY by RunEventLoop).
+	lastRecv atomic.Int64 // stores UnixNano; updated on inbound frames
+	lastPong atomic.Int64 // stores exact UnixNano; updated on CmdHeartResponse
 
 	// Callbacks
 	onStreamOpen          func(s *Stream)         // Called when server receives a new stream
@@ -67,6 +67,7 @@ type Session struct {
 	paddingPSHPreframedFn   func(streamID uint32, framed []byte, payloadLen int) (bool, error)
 	paddingSYNTargetWriteFn func(streamID uint32, addrData []byte) error
 	paddingCoalesce         atomic.Pointer[paddingCoalesceFuncs]
+	paddingFastRaw          atomic.Pointer[paddingFastRawFuncs]
 	hasCustomWriteFn        atomic.Bool
 	hasPSHWriteFn           atomic.Bool
 
@@ -78,13 +79,13 @@ type Session struct {
 	highPriCond    *sync.Cond
 
 	// Contention-coalescing batch writer for steady-state unpadded bulk CmdPSH.
-	// Uses pooled 256 KiB buffers so idle sessions pin zero batch memory.
-	batchMu       sync.Mutex
-	batchBusy     bool
-	batchBusyFast atomic.Bool
-	batchBufp     *[]byte
-	batchBuf      []byte
-	batchWaiter   *writeBatchWaiter
+	// Uses a 3-state atomic (batchIdle/batchBusyEmpty/batchBusyQueued) so uncontended
+	// bulk writes never touch batchMu, and pooled 256 KiB buffers so idle sessions pin 0 B.
+	batchMu     sync.Mutex
+	batchState  atomic.Int32
+	batchBufp   *[]byte
+	batchBuf    []byte
+	batchWaiter *writeBatchWaiter
 
 	// Non-blocking outbound control queue (CmdSYNACK, CmdWindowUpdate, CmdFIN,
 	// CmdHeartResponse) so RunEventLoop and Stream.Read never block on writeMu.
@@ -112,6 +113,11 @@ type paddingCoalesceFuncs struct {
 	writeRaw    func(data []byte) error
 }
 
+type paddingFastRawFuncs struct {
+	schemeGen        func() uint32
+	writeRawUnlocked func(data []byte) error
+}
+
 type writeBatchWaiter struct {
 	done chan struct{}
 	err  error
@@ -123,8 +129,34 @@ const (
 	maxCoalesceBatchBytes  = 256 << 10
 	batchCoalescePoolCap   = maxCoalesceBatchBytes + 1024
 	maxCoalesceDrainRounds = 4
-	sessionReadBufSize     = 128 * 1024
+	sessionReadBufSize     = 16 * 1024
+
+	batchIdle       int32 = 0
+	batchBusyEmpty  int32 = 1
+	batchBusyQueued int32 = 2
 )
+
+var (
+	coarseClockNs   atomic.Int64
+	coarseClockOnce sync.Once
+)
+
+func coarseNowNano() int64 {
+	if ns := coarseClockNs.Load(); ns != 0 {
+		return ns
+	}
+	now := time.Now().UnixNano()
+	coarseClockNs.CompareAndSwap(0, now)
+	coarseClockOnce.Do(func() {
+		go func() {
+			ticker := time.NewTicker(50 * time.Millisecond)
+			for t := range ticker.C {
+				coarseClockNs.Store(t.UnixNano())
+			}
+		}()
+	})
+	return now
+}
 
 var batchCoalesceBufPool = sync.Pool{
 	New: func() any {
@@ -148,31 +180,27 @@ func NewSession(conn io.ReadWriteCloser, seq uint64) *Session {
 		streams:      make(map[uint32]*Stream),
 		doneCh:       make(chan struct{}),
 		localVersion: CurrentVersion,
-		maxStreams:   DefaultMaxStreams,
-		ctrlCh:       make(chan ctrlFrame, 256),
+		ctrlCh:       make(chan ctrlFrame, 64),
 		errCh:        make(chan error, 1),
 	}
+	s.maxStreams.Store(DefaultMaxStreams)
 	s.highPriCond = sync.NewCond(&s.highPriMu)
-	now := time.Now().UnixNano()
-	s.lastActive.Store(now)
+	now := coarseNowNano()
+	s.lastSend.Store(now)
 	s.lastRecv.Store(now)
-	s.lastPong.Store(now)
+	s.lastPong.Store(time.Now().UnixNano())
 	return s
 }
 
 // SetMaxStreams changes the per-session stream limit. n <= 0 disables the
 // limit. It should be called before the session starts processing streams.
 func (s *Session) SetMaxStreams(n int) {
-	s.streamMu.Lock()
-	s.maxStreams = n
-	s.streamMu.Unlock()
+	s.maxStreams.Store(int32(n))
 }
 
 // MaxStreams returns the current per-session stream limit (0 = unlimited).
 func (s *Session) MaxStreams() int {
-	s.streamMu.RLock()
-	defer s.streamMu.RUnlock()
-	return s.maxStreams
+	return int(s.maxStreams.Load())
 }
 
 // streamCount returns the number of currently tracked streams.
@@ -227,7 +255,8 @@ func (s *Session) OpenStream() (*Stream, error) {
 	}
 
 	id := s.nextID.Add(1)
-	stream := newStream(id, s)
+	fastOpen := s.fastOpen.Load()
+	stream := newStreamWithOpen(id, s, !fastOpen)
 
 	s.streamMu.Lock()
 	if s.flowControl.Load() {
@@ -243,21 +272,20 @@ func (s *Session) OpenStream() (*Stream, error) {
 	// Send SYN (stack ctrlFrame avoids heap-allocating a *Frame per OpenStream).
 	var syn [1]ctrlFrame
 	syn[0] = ctrlFrame{cmd: CmdSYN, streamID: id}
-	if err := s.writeControlBatch(syn[:]); err != nil {
+	if err := s.writeControlBatch(syn[:], false); err != nil {
 		s.openMu.Unlock()
 		stream.closeByRemote(err)
 		return nil, fmt.Errorf("tsunami: send SYN: %w", err)
 	}
 	s.openMu.Unlock()
 
-	if !s.fastOpen.Load() {
+	if !fastOpen {
 		if err := stream.waitForOpen(10 * time.Second); err != nil {
 			_ = stream.Close()
 			return nil, err
 		}
 	}
 
-	s.lastActive.Store(time.Now().UnixNano())
 	return stream, nil
 }
 
@@ -290,12 +318,12 @@ func (s *Session) OpenStreamWithTarget(addrData []byte) (*Stream, error) {
 	}
 
 	id := s.nextID.Add(1)
-	stream := newStream(id, s)
+	stream := newStreamWithOpen(id, s, false)
 
 	s.streamMu.Lock()
 	if s.flowControl.Load() {
 		stream.initFlowControl(s.localStreamWindow, s.remoteStreamWindow)
-		stream.sendWindow -= int64(len(addrData))
+		stream.sendWindow.Add(-int64(len(addrData)))
 	}
 	s.streams[id] = stream
 	count := len(s.streams)
@@ -304,7 +332,7 @@ func (s *Session) OpenStreamWithTarget(addrData []byte) (*Stream, error) {
 
 	s.notifyStreamCountChange(count)
 
-	if err := s.writeSYNWithTarget(id, addrData); err != nil {
+	if err := s.writeSYNWithTarget(stream, addrData); err != nil {
 		s.openMu.Unlock()
 		stream.closeByRemote(err)
 		return nil, fmt.Errorf("tsunami: send SYN+target: %w", err)
@@ -312,7 +340,6 @@ func (s *Session) OpenStreamWithTarget(addrData []byte) (*Stream, error) {
 	s.openMu.Unlock()
 
 	stream.bytesWritten.Add(int64(len(addrData)))
-	s.lastActive.Store(time.Now().UnixNano())
 	return stream, nil
 }
 
@@ -344,13 +371,23 @@ func (s *Session) SetIdleSince(t time.Time) {
 	}
 }
 
-// LastActive returns the time of last activity.
+// LastActive returns the time of last send or receive activity.
 func (s *Session) LastActive() time.Time {
-	ns := s.lastActive.Load()
+	ns := s.lastSend.Load()
+	if r := s.lastRecv.Load(); r > ns {
+		ns = r
+	}
 	if ns == 0 {
 		return time.Time{}
 	}
 	return time.Unix(0, ns)
+}
+
+func (s *Session) touchSend() {
+	now := coarseNowNano()
+	if s.lastSend.Load() != now {
+		s.lastSend.Store(now)
+	}
 }
 
 // LastRecv returns the time of the most recently received valid frame.
@@ -431,7 +468,7 @@ func (s *Session) enqueueControl(cf ctrlFrame) {
 		go func(f ctrlFrame) {
 			var one [1]ctrlFrame
 			one[0] = f
-			_ = s.writeControlBatch(one[:])
+			_ = s.writeControlBatch(one[:], true)
 		}(cf)
 	}
 }
@@ -455,12 +492,12 @@ func (s *Session) runControlWriter() {
 				}
 			}
 		flush:
-			_ = s.writeControlBatch(batch[:n])
+			_ = s.writeControlBatch(batch[:n], true)
 		}
 	}
 }
 
-func (s *Session) writeControlBatch(batch []ctrlFrame) error {
+func (s *Session) writeControlBatch(batch []ctrlFrame, drainMore bool) error {
 	if len(batch) == 0 || s.closed.Load() {
 		return nil
 	}
@@ -487,9 +524,32 @@ func (s *Session) writeControlBatch(batch []ctrlFrame) error {
 		}
 		s.ctrlPtrs[i] = &s.ctrlFrames[i]
 	}
-	now := time.Now().UnixNano()
-	s.lastActive.Store(now)
-	s.writingSince.Store(now)
+	// Re-drain control frames that queued while waiting for writeMu so they
+	// coalesce into a single ctl record instead of extra standalone writes.
+	if drainMore {
+		for n < len(s.ctrlFrames) {
+			select {
+			case cf := <-s.ctrlCh:
+				data := cf.data
+				if cf.cmd == CmdWindowUpdate {
+					binary.BigEndian.PutUint32(s.ctrlWinBufs[n][:], cf.winDelta)
+					data = s.ctrlWinBufs[n][:]
+				}
+				s.ctrlFrames[n] = Frame{
+					Command:  cf.cmd,
+					StreamID: cf.streamID,
+					Data:     data,
+				}
+				s.ctrlPtrs[n] = &s.ctrlFrames[n]
+				n++
+			default:
+				goto sendBatch
+			}
+		}
+	}
+sendBatch:
+	s.touchSend()
+	s.writeEpoch.Add(1)
 	var err error
 	if s.paddingWriteFn != nil {
 		err = s.paddingWriteFn(s.ctrlPtrs[:n])
@@ -502,7 +562,7 @@ func (s *Session) writeControlBatch(batch []ctrlFrame) error {
 		s.ctrlFrames[i].Data = nil
 		s.ctrlPtrs[i] = nil
 	}
-	s.writingSince.Store(0)
+	s.writeEpoch.Add(1)
 	s.unlockWriteHighPri()
 	if err != nil && !s.closed.Load() {
 		go func() { _ = s.Close() }()
@@ -532,7 +592,7 @@ func (s *Session) appendPendingControlLocked(buf []byte) []byte {
 				go func(f ctrlFrame) {
 					var one [1]ctrlFrame
 					one[0] = f
-					_ = s.writeControlBatch(one[:])
+					_ = s.writeControlBatch(one[:], true)
 				}(cf)
 				return buf
 			}
@@ -554,23 +614,57 @@ func (s *Session) appendPendingControlLocked(buf []byte) []byte {
 }
 
 func (s *Session) canSessionCoalesce() bool {
+	if s.activeStreams.Load() <= 1 {
+		return false
+	}
 	if s.paddingCoalesce.Load() != nil {
 		return true
 	}
 	return !s.hasCustomWriteFn.Load() && !s.hasPSHWriteFn.Load()
 }
 
-func (s *Session) canCoalescePSH(streamID uint32) bool {
-	if streamID == 0 {
+func (s *Session) canCoalesceStream(st *Stream) bool {
+	if st == nil || st.id == 0 {
 		return false
 	}
+	if fast := s.paddingFastRaw.Load(); fast != nil {
+		if st.paddingDoneGen.Load() == fast.schemeGen() {
+			return true
+		}
+	}
 	if fns := s.paddingCoalesce.Load(); fns != nil {
-		return fns.canCoalesce(streamID)
+		if fns.canCoalesce(st.id) {
+			if fast := s.paddingFastRaw.Load(); fast != nil {
+				st.paddingDoneGen.Store(fast.schemeGen())
+			}
+			return true
+		}
+		return false
 	}
 	return !s.hasCustomWriteFn.Load() && !s.hasPSHWriteFn.Load()
 }
 
+func (s *Session) promoteStreamPaddingDone(st *Stream) {
+	if st == nil || st.id == 0 {
+		return
+	}
+	fast := s.paddingFastRaw.Load()
+	if fast == nil {
+		return
+	}
+	curGen := fast.schemeGen()
+	if st.paddingDoneGen.Load() == curGen {
+		return
+	}
+	if fns := s.paddingCoalesce.Load(); fns != nil && fns.canCoalesce(st.id) {
+		st.paddingDoneGen.Store(curGen)
+	}
+}
+
 func (s *Session) writeRawCoalescedLocked(data []byte) error {
+	if fast := s.paddingFastRaw.Load(); fast != nil {
+		return fast.writeRawUnlocked(data)
+	}
 	if fns := s.paddingCoalesce.Load(); fns != nil {
 		return fns.writeRaw(data)
 	}
@@ -578,8 +672,8 @@ func (s *Session) writeRawCoalescedLocked(data []byte) error {
 	return err
 }
 
-func (s *Session) tryEnqueueBulkPSH(streamID uint32, framed []byte, payload []byte) (bool, error) {
-	if !s.batchBusyFast.Load() || s.highPriWaiters.Load() > 0 || s.closed.Load() {
+func (s *Session) tryEnqueueBulkPSH(st *Stream, framed []byte, payload []byte) (bool, error) {
+	if s.batchState.Load() == batchIdle || s.highPriWaiters.Load() > 0 || s.closed.Load() {
 		return false, nil
 	}
 	var wireSize int
@@ -592,12 +686,17 @@ func (s *Session) tryEnqueueBulkPSH(streamID uint32, framed []byte, payload []by
 	if wireSize <= 0 || wireSize > maxCoalesceBatchBytes {
 		return false, nil
 	}
-	if !s.canCoalescePSH(streamID) {
+	if !s.canCoalesceStream(st) {
 		return false, nil
 	}
 
 	s.batchMu.Lock()
-	if !s.batchBusy || s.highPriWaiters.Load() > 0 || s.closed.Load() || len(s.batchBuf)+wireSize > maxCoalesceBatchBytes {
+	state := s.batchState.Load()
+	if state == batchIdle || s.highPriWaiters.Load() > 0 || s.closed.Load() || len(s.batchBuf)+wireSize > maxCoalesceBatchBytes {
+		s.batchMu.Unlock()
+		return false, nil
+	}
+	if state == batchBusyEmpty && !s.batchState.CompareAndSwap(batchBusyEmpty, batchBusyQueued) {
 		s.batchMu.Unlock()
 		return false, nil
 	}
@@ -615,7 +714,7 @@ func (s *Session) tryEnqueueBulkPSH(streamID uint32, framed []byte, payload []by
 				n = MaxFrameDataLen
 			}
 			hdr[0] = byte(CmdPSH)
-			binary.BigEndian.PutUint32(hdr[1:5], streamID)
+			binary.BigEndian.PutUint32(hdr[1:5], st.id)
 			binary.BigEndian.PutUint16(hdr[5:7], uint16(n))
 			s.batchBuf = append(s.batchBuf, hdr[:]...)
 			s.batchBuf = append(s.batchBuf, payload[off:off+n]...)
@@ -633,21 +732,21 @@ func (s *Session) tryEnqueueBulkPSH(streamID uint32, framed []byte, payload []by
 	return true, waiter.err
 }
 
-func (s *Session) acquireBulkOrCoalesce(streamID uint32, framed []byte, payload []byte) (bool, error) {
-	if ok, err := s.tryEnqueueBulkPSH(streamID, framed, payload); ok {
+func (s *Session) acquireBulkOrCoalesce(st *Stream, framed []byte, payload []byte) (bool, error) {
+	if ok, err := s.tryEnqueueBulkPSH(st, framed, payload); ok {
 		return true, err
 	}
 	s.waitForHighPri()
 	if s.closed.Load() {
 		return true, ErrSessionClosed
 	}
-	if ok, err := s.tryEnqueueBulkPSH(streamID, framed, payload); ok {
+	if ok, err := s.tryEnqueueBulkPSH(st, framed, payload); ok {
 		return true, err
 	}
 	if s.writeMu.TryLock() {
 		return false, nil
 	}
-	if ok, err := s.tryEnqueueBulkPSH(streamID, framed, payload); ok {
+	if ok, err := s.tryEnqueueBulkPSH(st, framed, payload); ok {
 		return true, err
 	}
 	s.writeMu.Lock()
@@ -655,18 +754,17 @@ func (s *Session) acquireBulkOrCoalesce(streamID uint32, framed []byte, payload 
 }
 
 func (s *Session) markBatchBusy() {
-	s.batchMu.Lock()
-	s.batchBusy = true
-	s.batchBusyFast.Store(true)
-	s.batchMu.Unlock()
+	s.batchState.Store(batchBusyEmpty)
 }
 
 func (s *Session) drainCoalescedBatches(prevErr error) {
 	for rounds := 0; ; rounds++ {
+		if s.batchState.CompareAndSwap(batchBusyEmpty, batchIdle) {
+			return
+		}
 		s.batchMu.Lock()
 		if len(s.batchBuf) == 0 {
-			s.batchBusy = false
-			s.batchBusyFast.Store(false)
+			s.batchState.Store(batchIdle)
 			if s.batchBufp != nil {
 				if cap(s.batchBuf) == batchCoalescePoolCap {
 					*s.batchBufp = s.batchBuf[:0]
@@ -690,8 +788,9 @@ func (s *Session) drainCoalescedBatches(prevErr error) {
 			s.highPriWaiters.Load() > 0 ||
 			rounds >= maxCoalesceDrainRounds-1
 		if stopAfterThis {
-			s.batchBusy = false
-			s.batchBusyFast.Store(false)
+			s.batchState.Store(batchIdle)
+		} else {
+			s.batchState.Store(batchBusyEmpty)
 		}
 		s.batchMu.Unlock()
 
@@ -702,11 +801,10 @@ func (s *Session) drainCoalescedBatches(prevErr error) {
 			flushErr = ErrSessionClosed
 		} else {
 			toFlush = s.appendPendingControlLocked(toFlush)
-			now := time.Now().UnixNano()
-			s.lastActive.Store(now)
-			s.writingSince.Store(now)
+			s.touchSend()
+			s.writeEpoch.Add(1)
 			flushErr = s.writeRawCoalescedLocked(toFlush)
-			s.writingSince.Store(0)
+			s.writeEpoch.Add(1)
 			if flushErr != nil {
 				prevErr = flushErr
 				if !s.closed.Load() {
@@ -747,13 +845,12 @@ func (s *Session) writeFrame(f *Frame) error {
 		s.unlockWriteHighPri()
 		return ErrSessionClosed
 	}
-	now := time.Now().UnixNano()
-	// Idle keepalive CmdWaste frames must not reset lastActive, otherwise a
+	// Idle keepalive CmdWaste frames must not reset lastSend, otherwise a
 	// blackholed TCP socket would keep postponing real CmdHeartRequest probes.
 	if f.Command != CmdWaste {
-		s.lastActive.Store(now)
+		s.touchSend()
 	}
-	s.writingSince.Store(now)
+	s.writeEpoch.Add(1)
 	var err error
 	if s.paddingWriteFn != nil {
 		s.ctrlPtrs[0] = f
@@ -762,7 +859,7 @@ func (s *Session) writeFrame(f *Frame) error {
 	} else {
 		err = s.writer.WriteFrame(f)
 	}
-	s.writingSince.Store(0)
+	s.writeEpoch.Add(1)
 	s.unlockWriteHighPri()
 	if err != nil && !s.closed.Load() {
 		go func() { _ = s.Close() }()
@@ -796,16 +893,15 @@ func (s *Session) writeFrames(frames []*Frame) error {
 		s.unlockWriteBulk()
 		return ErrSessionClosed
 	}
-	now := time.Now().UnixNano()
-	s.lastActive.Store(now)
-	s.writingSince.Store(now)
+	s.touchSend()
+	s.writeEpoch.Add(1)
 	var err error
 	if s.paddingWriteFn != nil {
 		err = s.paddingWriteFn(frames)
 	} else {
 		err = s.writer.WriteFrames(frames)
 	}
-	s.writingSince.Store(0)
+	s.writeEpoch.Add(1)
 	s.unlockWriteBulk()
 	if err != nil && !s.closed.Load() {
 		go func() { _ = s.Close() }()
@@ -817,7 +913,7 @@ func (s *Session) canWritePSHDirect() bool {
 	return !s.hasCustomWriteFn.Load() || s.hasPSHWriteFn.Load()
 }
 
-func (s *Session) writePSHData(streamID uint32, data []byte) error {
+func (s *Session) writePSHData(st *Stream, data []byte) error {
 	if s.closed.Load() {
 		return ErrSessionClosed
 	}
@@ -830,16 +926,18 @@ func (s *Session) writePSHData(streamID uint32, data []byte) error {
 			s.unlockWriteHighPri()
 			return ErrSessionClosed
 		}
-		now := time.Now().UnixNano()
-		s.lastActive.Store(now)
-		s.writingSince.Store(now)
+		s.touchSend()
+		s.writeEpoch.Add(1)
 		var err error
 		if s.paddingPSHWriteFn != nil {
-			err = s.paddingPSHWriteFn(streamID, data)
+			err = s.paddingPSHWriteFn(st.id, data)
+			if err == nil {
+				s.promoteStreamPaddingDone(st)
+			}
 		} else {
-			err = s.writeRawPSHLocked(streamID, data)
+			err = s.writeRawPSHLocked(st.id, data)
 		}
-		s.writingSince.Store(0)
+		s.writeEpoch.Add(1)
 		s.unlockWriteHighPri()
 		if err != nil && !s.closed.Load() {
 			go func() { _ = s.Close() }()
@@ -847,7 +945,7 @@ func (s *Session) writePSHData(streamID uint32, data []byte) error {
 		return err
 	}
 
-	if coalesced, err := s.acquireBulkOrCoalesce(streamID, nil, data); coalesced {
+	if coalesced, err := s.acquireBulkOrCoalesce(st, nil, data); coalesced {
 		return err
 	}
 	if s.closed.Load() {
@@ -858,16 +956,18 @@ func (s *Session) writePSHData(streamID uint32, data []byte) error {
 	if coalesce {
 		s.markBatchBusy()
 	}
-	now := time.Now().UnixNano()
-	s.lastActive.Store(now)
-	s.writingSince.Store(now)
+	s.touchSend()
+	s.writeEpoch.Add(1)
 	var err error
 	if s.paddingPSHWriteFn != nil {
-		err = s.paddingPSHWriteFn(streamID, data)
+		err = s.paddingPSHWriteFn(st.id, data)
+		if err == nil {
+			s.promoteStreamPaddingDone(st)
+		}
 	} else {
-		err = s.writeRawPSHLocked(streamID, data)
+		err = s.writeRawPSHLocked(st.id, data)
 	}
-	s.writingSince.Store(0)
+	s.writeEpoch.Add(1)
 	if coalesce {
 		s.drainCoalescedBatches(err)
 	}
@@ -878,7 +978,7 @@ func (s *Session) writePSHData(streamID uint32, data []byte) error {
 	return err
 }
 
-func (s *Session) writePSHPreframed(streamID uint32, framed []byte, payloadLen int) error {
+func (s *Session) writePSHPreframed(st *Stream, framed []byte, payloadLen int) error {
 	if s.closed.Load() {
 		return ErrSessionClosed
 	}
@@ -888,11 +988,10 @@ func (s *Session) writePSHPreframed(streamID uint32, framed []byte, payloadLen i
 			s.unlockWriteHighPri()
 			return ErrSessionClosed
 		}
-		now := time.Now().UnixNano()
-		s.lastActive.Store(now)
-		s.writingSince.Store(now)
-		err := s.writePSHPreframedLocked(streamID, framed, payloadLen)
-		s.writingSince.Store(0)
+		s.touchSend()
+		s.writeEpoch.Add(1)
+		err := s.writePSHPreframedLocked(st, framed, payloadLen)
+		s.writeEpoch.Add(1)
 		s.unlockWriteHighPri()
 		if err != nil && !s.closed.Load() {
 			go func() { _ = s.Close() }()
@@ -900,7 +999,7 @@ func (s *Session) writePSHPreframed(streamID uint32, framed []byte, payloadLen i
 		return err
 	}
 
-	if coalesced, err := s.acquireBulkOrCoalesce(streamID, framed, nil); coalesced {
+	if coalesced, err := s.acquireBulkOrCoalesce(st, framed, nil); coalesced {
 		return err
 	}
 	if s.closed.Load() {
@@ -911,11 +1010,10 @@ func (s *Session) writePSHPreframed(streamID uint32, framed []byte, payloadLen i
 	if coalesce {
 		s.markBatchBusy()
 	}
-	now := time.Now().UnixNano()
-	s.lastActive.Store(now)
-	s.writingSince.Store(now)
-	err := s.writePSHPreframedLocked(streamID, framed, payloadLen)
-	s.writingSince.Store(0)
+	s.touchSend()
+	s.writeEpoch.Add(1)
+	err := s.writePSHPreframedLocked(st, framed, payloadLen)
+	s.writeEpoch.Add(1)
 	if coalesce {
 		s.drainCoalescedBatches(err)
 	}
@@ -926,23 +1024,40 @@ func (s *Session) writePSHPreframed(streamID uint32, framed []byte, payloadLen i
 	return err
 }
 
-func (s *Session) writePSHPreframedLocked(streamID uint32, framed []byte, payloadLen int) error {
+func (s *Session) writePSHPreframedLocked(st *Stream, framed []byte, payloadLen int) error {
+	// Ultra-fast steady-state path: 1 atomic load confirms stream is permanently
+	// past its handshake padding epoch; Session.writeMu already serializes pw.w,
+	// so skip readyMu.RLock(), map lookup, and pw.mu.Lock() completely.
+	if fast := s.paddingFastRaw.Load(); fast != nil {
+		curGen := fast.schemeGen()
+		if st.paddingDoneGen.Load() == curGen {
+			return fast.writeRawUnlocked(framed)
+		}
+	}
 	if s.paddingPSHPreframedFn != nil {
-		handled, err := s.paddingPSHPreframedFn(streamID, framed, payloadLen)
+		handled, err := s.paddingPSHPreframedFn(st.id, framed, payloadLen)
 		if !handled && err == nil {
 			payload := framed[FrameHeaderLen:]
 			if s.paddingPSHWriteFn != nil {
-				return s.paddingPSHWriteFn(streamID, payload)
+				err = s.paddingPSHWriteFn(st.id, payload)
+			} else {
+				err = s.writeRawPSHLocked(st.id, payload)
 			}
-			return s.writeRawPSHLocked(streamID, payload)
+		}
+		if err == nil {
+			s.promoteStreamPaddingDone(st)
 		}
 		return err
 	}
 	if s.paddingPSHWriteFn != nil {
-		return s.paddingPSHWriteFn(streamID, framed[FrameHeaderLen:])
+		err := s.paddingPSHWriteFn(st.id, framed[FrameHeaderLen:])
+		if err == nil {
+			s.promoteStreamPaddingDone(st)
+		}
+		return err
 	}
 	if s.paddingWriteFn != nil {
-		s.ctrlFrames[0] = Frame{Command: CmdPSH, StreamID: streamID, Data: framed[FrameHeaderLen:]}
+		s.ctrlFrames[0] = Frame{Command: CmdPSH, StreamID: st.id, Data: framed[FrameHeaderLen:]}
 		s.ctrlPtrs[0] = &s.ctrlFrames[0]
 		err := s.paddingWriteFn(s.ctrlPtrs[:1])
 		s.ctrlFrames[0].Data = nil
@@ -953,7 +1068,7 @@ func (s *Session) writePSHPreframedLocked(streamID uint32, framed []byte, payloa
 	return err
 }
 
-func (s *Session) writeSYNWithTarget(streamID uint32, addrData []byte) error {
+func (s *Session) writeSYNWithTarget(st *Stream, addrData []byte) error {
 	if s.closed.Load() {
 		return ErrSessionClosed
 	}
@@ -962,15 +1077,17 @@ func (s *Session) writeSYNWithTarget(streamID uint32, addrData []byte) error {
 		s.unlockWriteHighPri()
 		return ErrSessionClosed
 	}
-	now := time.Now().UnixNano()
-	s.lastActive.Store(now)
-	s.writingSince.Store(now)
+	s.touchSend()
+	s.writeEpoch.Add(1)
 	var err error
 	if s.paddingSYNTargetWriteFn != nil {
-		err = s.paddingSYNTargetWriteFn(streamID, addrData)
+		err = s.paddingSYNTargetWriteFn(st.id, addrData)
+		if err == nil {
+			s.promoteStreamPaddingDone(st)
+		}
 	} else {
-		s.ctrlFrames[0] = Frame{Command: CmdSYN, StreamID: streamID}
-		s.ctrlFrames[1] = Frame{Command: CmdPSH, StreamID: streamID, Data: addrData}
+		s.ctrlFrames[0] = Frame{Command: CmdSYN, StreamID: st.id}
+		s.ctrlFrames[1] = Frame{Command: CmdPSH, StreamID: st.id, Data: addrData}
 		s.ctrlPtrs[0] = &s.ctrlFrames[0]
 		s.ctrlPtrs[1] = &s.ctrlFrames[1]
 		if s.paddingWriteFn != nil {
@@ -982,7 +1099,7 @@ func (s *Session) writeSYNWithTarget(streamID uint32, addrData []byte) error {
 		s.ctrlPtrs[0] = nil
 		s.ctrlPtrs[1] = nil
 	}
-	s.writingSince.Store(0)
+	s.writeEpoch.Add(1)
 	s.unlockWriteHighPri()
 	if err != nil && !s.closed.Load() {
 		go func() { _ = s.Close() }()
@@ -1052,7 +1169,7 @@ func (s *Session) removeStream(id uint32) {
 	s.notifyStreamCountChange(count)
 
 	if count == 0 {
-		s.idleSince.Store(time.Now().UnixNano())
+		s.idleSince.Store(coarseNowNano())
 	}
 
 	// Run the callback after streamMu is released. The padding writer uses this
@@ -1152,11 +1269,29 @@ func (s *Session) SetPaddingCoalesceFns(canFn func(streamID uint32) bool, rawFn 
 	s.writeMu.Unlock()
 }
 
+// SetPaddingFastRawFn wires a scheme-generation getter and an unlocked raw
+// writer (safe because Session.writeMu already serializes all writes to pw.w)
+// so steady-state streams bypass readyMu, map lookups, and pw.mu completely.
+func (s *Session) SetPaddingFastRawFn(genFn func() uint32, rawUnlockedFn func(data []byte) error) {
+	s.writeMu.Lock()
+	if genFn != nil && rawUnlockedFn != nil {
+		s.paddingFastRaw.Store(&paddingFastRawFuncs{schemeGen: genFn, writeRawUnlocked: rawUnlockedFn})
+	} else {
+		s.paddingFastRaw.Store(nil)
+	}
+	s.writeMu.Unlock()
+}
+
 // notifyStreamCountChange calls the stream count change callback if set.
 func (s *Session) notifyStreamCountChange(count int) {
 	if s.onStreamCountChange != nil {
 		s.onStreamCountChange(count)
 	}
+}
+
+type streamCacheSlot struct {
+	id uint32
+	st *Stream
 }
 
 // RunEventLoop runs the session event loop, reading and dispatching frames.
@@ -1169,6 +1304,10 @@ func (s *Session) RunEventLoop() error {
 	defer close(stopWatch)
 
 	reader := NewBufferedFrameReader(s.conn, sessionReadBufSize)
+	var streamCache [4]streamCacheSlot
+	defer func() { streamCache = [4]streamCacheSlot{} }()
+	lastRecvStored := s.lastRecv.Load()
+
 	for {
 		if s.closed.Load() {
 			return nil
@@ -1182,19 +1321,25 @@ func (s *Session) RunEventLoop() error {
 			return fmt.Errorf("tsunami: read frame: %w", err)
 		}
 
-		now := time.Now().UnixNano()
-		s.lastActive.Store(now)
-		s.lastRecv.Store(now)
+		if now := coarseNowNano(); now != lastRecvStored {
+			s.lastRecv.Store(now)
+			lastRecvStored = now
+		}
 
-		if err := s.handleFramePooled(frame, poolBuf); err != nil {
+		if err := s.handleFramePooledCached(frame, poolBuf, &streamCache); err != nil {
 			return err
 		}
 	}
 }
 
 func (s *Session) runWriteWatchdog(stopCh <-chan struct{}) {
-	ticker := time.NewTicker(5 * time.Second)
+	const tickInterval = 5 * time.Second
+	const maxStuckTicks = int(sessionWriteDeadline / tickInterval)
+	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
+
+	var stuckEpoch uint64
+	var stuckTicks int
 	for {
 		select {
 		case <-stopCh:
@@ -1202,13 +1347,24 @@ func (s *Session) runWriteWatchdog(stopCh <-chan struct{}) {
 		case <-s.doneCh:
 			return
 		case <-ticker.C:
-			ws := s.writingSince.Load()
-			if ws != 0 && time.Now().UnixNano()-ws > int64(sessionWriteDeadline) {
-				if nc, ok := s.conn.(net.Conn); ok {
-					_ = nc.SetWriteDeadline(time.Unix(1, 0))
+			ep := s.writeEpoch.Load()
+			if ep&1 == 1 {
+				if ep == stuckEpoch {
+					stuckTicks++
+					if stuckTicks >= maxStuckTicks {
+						if nc, ok := s.conn.(net.Conn); ok {
+							_ = nc.SetWriteDeadline(time.Unix(1, 0))
+						}
+						_ = s.Close()
+						return
+					}
+				} else {
+					stuckEpoch = ep
+					stuckTicks = 1
 				}
-				_ = s.Close()
-				return
+			} else {
+				stuckEpoch = 0
+				stuckTicks = 0
 			}
 		}
 	}
@@ -1216,10 +1372,27 @@ func (s *Session) runWriteWatchdog(stopCh <-chan struct{}) {
 
 // handleFrame dispatches a received frame.
 func (s *Session) handleFrame(f *Frame) error {
-	return s.handleFramePooled(f, nil)
+	return s.handleFramePooledCached(f, nil, nil)
 }
 
-func (s *Session) handleFramePooled(f *Frame, poolBuf *[]byte) error {
+func (s *Session) lookupStreamCached(id uint32, cache *[4]streamCacheSlot) *Stream {
+	if cache != nil {
+		slot := &cache[id&3]
+		if slot.id == id && slot.st != nil {
+			if !slot.st.closed.Load() {
+				return slot.st
+			}
+			*slot = streamCacheSlot{}
+		}
+	}
+	st := s.getStream(id)
+	if cache != nil && st != nil && !st.closed.Load() {
+		cache[id&3] = streamCacheSlot{id: id, st: st}
+	}
+	return st
+}
+
+func (s *Session) handleFramePooledCached(f *Frame, poolBuf *[]byte, cache *[4]streamCacheSlot) error {
 	switch f.Command {
 	case CmdWaste:
 		// Silently discard padding data
@@ -1238,8 +1411,8 @@ func (s *Session) handleFramePooled(f *Frame, poolBuf *[]byte) error {
 			return nil
 		}
 
-		// Server-side: new stream opened by client.
-		stream := newStream(f.StreamID, s)
+		// Server-side: new stream opened by client (never waits for SYNACK).
+		stream := newStreamWithOpen(f.StreamID, s, false)
 		s.streamMu.Lock()
 		if s.flowControl.Load() {
 			stream.initFlowControl(s.localStreamWindow, s.remoteStreamWindow)
@@ -1249,6 +1422,9 @@ func (s *Session) handleFramePooled(f *Frame, poolBuf *[]byte) error {
 		s.activeStreams.Store(int32(count))
 		s.streamMu.Unlock()
 		s.lastRemoteStreamID = f.StreamID
+		if cache != nil {
+			cache[f.StreamID&3] = streamCacheSlot{id: f.StreamID, st: stream}
+		}
 		s.notifyStreamCountChange(count)
 		if s.onStreamOpen != nil {
 			go s.onStreamOpen(stream)
@@ -1259,20 +1435,23 @@ func (s *Session) handleFramePooled(f *Frame, poolBuf *[]byte) error {
 
 	case CmdSYNACK:
 		// Client-side: stream confirmed by server
-		stream := s.getStream(f.StreamID)
+		stream := s.lookupStreamCached(f.StreamID, cache)
 		if stream == nil {
 			return nil // ignore for unknown streams
 		}
 		if len(f.Data) > 0 {
 			// Error response — close the stream
 			log.Printf("tsunami: stream %d rejected: %s", f.StreamID, string(f.Data))
+			if cache != nil && cache[f.StreamID&3].id == f.StreamID {
+				cache[f.StreamID&3] = streamCacheSlot{}
+			}
 			stream.closeByRemote(fmt.Errorf("%w: %s", ErrStreamRejected, string(f.Data)))
 			return nil
 		}
 		stream.resolveOpen(nil)
 
 	case CmdPSH:
-		stream := s.getStream(f.StreamID)
+		stream := s.lookupStreamCached(f.StreamID, cache)
 		if stream == nil {
 			putRecvPayloadBuf(poolBuf)
 			return nil // ignore data for closed/unknown streams
@@ -1280,6 +1459,9 @@ func (s *Session) handleFramePooled(f *Frame, poolBuf *[]byte) error {
 		if err := stream.deliverDataPooled(f.Data, poolBuf); err != nil {
 			if errors.Is(err, ErrStreamRecvOverflow) {
 				log.Printf("tsunami: stream %d receive buffer overflow; closing stream", f.StreamID)
+				if cache != nil && cache[f.StreamID&3].id == f.StreamID {
+					cache[f.StreamID&3] = streamCacheSlot{}
+				}
 				stream.closeByRemote(ErrStreamRecvOverflow)
 				s.enqueueControl(ctrlFrame{cmd: CmdFIN, streamID: f.StreamID})
 			}
@@ -1287,7 +1469,7 @@ func (s *Session) handleFramePooled(f *Frame, poolBuf *[]byte) error {
 		}
 
 	case CmdWindowUpdate:
-		stream := s.getStream(f.StreamID)
+		stream := s.lookupStreamCached(f.StreamID, cache)
 		if stream == nil || len(f.Data) != 4 {
 			return nil
 		}
@@ -1298,7 +1480,10 @@ func (s *Session) handleFramePooled(f *Frame, poolBuf *[]byte) error {
 		return nil
 
 	case CmdFIN:
-		stream := s.getStream(f.StreamID)
+		stream := s.lookupStreamCached(f.StreamID, cache)
+		if cache != nil && cache[f.StreamID&3].id == f.StreamID {
+			cache[f.StreamID&3] = streamCacheSlot{}
+		}
 		if stream != nil {
 			stream.closeByRemote(nil)
 		}
@@ -1308,8 +1493,10 @@ func (s *Session) handleFramePooled(f *Frame, poolBuf *[]byte) error {
 		return nil
 
 	case CmdHeartResponse:
-		// Received pong — reuse the timestamp already captured on frame arrival.
-		s.lastPong.Store(s.lastRecv.Load())
+		// Exact timestamp so LastPong().After(beforePong) checks stay exact.
+		now := time.Now().UnixNano()
+		s.lastPong.Store(now)
+		s.lastRecv.Store(now)
 		return nil
 
 	case CmdAlert:
@@ -1394,7 +1581,7 @@ func (s *Session) Close() error {
 		s.activeStreams.Store(0)
 		s.streamMu.Unlock()
 
-		if s.writingSince.Load() != 0 {
+		if s.writeEpoch.Load()&1 != 0 {
 			if nc, ok := s.conn.(net.Conn); ok {
 				_ = nc.SetWriteDeadline(time.Unix(1, 0))
 			}

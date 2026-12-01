@@ -38,8 +38,37 @@ type UDPPacket struct {
 	Data []byte
 }
 
+type preframedSingleWriter interface {
+	WritePreframedSingle(framed []byte, payloadLen int) error
+}
+
+var (
+	uotStreamReaderPool = sync.Pool{
+		New: func() any {
+			return bufio.NewReaderSize(nil, uotStreamReadBufBytes)
+		},
+	}
+	uotFallbackPayloadPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, 65535)
+			return &buf
+		},
+	}
+	uotSinglePktBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, protocol.FrameHeaderLen+1+16+2+2+65535)
+			return &buf
+		},
+	}
+)
+
 type cachedUDPAddr struct {
 	addrPort netip.AddrPort
+	expireAt time.Time
+}
+
+type cachedIPAddr struct {
+	addr     netip.Addr
 	expireAt time.Time
 }
 
@@ -58,7 +87,7 @@ type Relay struct {
 
 	// Per-relay resolve caches owned exclusively by the streamToUDP goroutine.
 	resolveCache   map[string]cachedUDPAddr
-	ipResolveCache map[netip.AddrPort]cachedUDPAddr
+	ipResolveCache map[netip.Addr]cachedIPAddr
 	resolve        func(string) (*net.UDPAddr, error) // resolves and validates the destination
 }
 
@@ -70,7 +99,7 @@ func NewRelay(stream io.ReadWriteCloser, resolve func(string) (*net.UDPAddr, err
 		stream:         stream,
 		natTable:       make(map[netip.AddrPort]int64),
 		resolveCache:   make(map[string]cachedUDPAddr),
-		ipResolveCache: make(map[netip.AddrPort]cachedUDPAddr),
+		ipResolveCache: make(map[netip.Addr]cachedIPAddr),
 		natTimeout:     120 * time.Second,
 		resolve:        resolve,
 	}
@@ -98,24 +127,19 @@ func (r *Relay) Run() error {
 	_ = r.udpConn.SetWriteBuffer(uotUDPSocketBufBytes)
 	defer r.closeUDP()
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	// Stream → UDP (client sends to target)
+	// Stream → UDP runs on a helper goroutine while UDP → Stream runs inline
+	// (2 goroutines per relay instead of 3).
+	done := make(chan struct{})
 	go func() {
-		defer wg.Done()
+		defer close(done)
 		defer r.closeUDP()
 		r.streamToUDP()
 	}()
 
-	// UDP → Stream (target replies to client)
-	go func() {
-		defer wg.Done()
-		r.udpToStream()
-		_ = r.stream.Close()
-	}()
+	r.udpToStream()
+	_ = r.stream.Close()
 
-	wg.Wait()
+	<-done
 	return nil
 }
 
@@ -185,11 +209,12 @@ func (r *Relay) resolveIPCached(rawAP netip.AddrPort, now time.Time) (netip.Addr
 		return netip.AddrPort{}, false
 	}
 
-	if cached, ok := r.ipResolveCache[rawAP]; ok {
+	rawAddr := rawAP.Addr().Unmap()
+	if cached, ok := r.ipResolveCache[rawAddr]; ok {
 		if now.Before(cached.expireAt) {
-			return cached.addrPort, true
+			return netip.AddrPortFrom(cached.addr, rawAP.Port()), true
 		}
-		delete(r.ipResolveCache, rawAP)
+		delete(r.ipResolveCache, rawAddr)
 	}
 
 	// Format address string only once on cache miss to invoke the policy resolver.
@@ -201,22 +226,25 @@ func (r *Relay) resolveIPCached(rawAP netip.AddrPort, now time.Time) (netip.Addr
 	if !ok {
 		return netip.AddrPort{}, false
 	}
-	ap := netip.AddrPortFrom(addr.Unmap(), uint16(udpAddr.Port))
+	unmapped := addr.Unmap()
+	ap := netip.AddrPortFrom(unmapped, uint16(udpAddr.Port))
 
-	if len(r.ipResolveCache) >= maxResolveCacheEntries {
-		for k, v := range r.ipResolveCache {
-			if !now.Before(v.expireAt) {
-				delete(r.ipResolveCache, k)
-			}
-		}
+	if uint16(udpAddr.Port) == rawAP.Port() {
 		if len(r.ipResolveCache) >= maxResolveCacheEntries {
-			for k := range r.ipResolveCache {
-				delete(r.ipResolveCache, k)
-				break
+			for k, v := range r.ipResolveCache {
+				if !now.Before(v.expireAt) {
+					delete(r.ipResolveCache, k)
+				}
+			}
+			if len(r.ipResolveCache) >= maxResolveCacheEntries {
+				for k := range r.ipResolveCache {
+					delete(r.ipResolveCache, k)
+					break
+				}
 			}
 		}
+		r.ipResolveCache[rawAddr] = cachedIPAddr{addr: unmapped, expireAt: now.Add(resolveCacheTTL)}
 	}
-	r.ipResolveCache[rawAP] = cachedUDPAddr{addrPort: ap, expireAt: now.Add(resolveCacheTTL)}
 	return ap, true
 }
 
@@ -282,41 +310,80 @@ func readUoTPacket(br *bufio.Reader, payloadBuf []byte, domainScratch *[258]byte
 	return ap, domainTarget, isIP, data, nil
 }
 
-// hasCompleteBufferedUoTPacket checks via Peek whether br already holds a
-// complete UoT packet in memory so batch sendmmsg never blocks waiting for a 2nd packet.
-func hasCompleteBufferedUoTPacket(br *bufio.Reader) bool {
-	avail := br.Buffered()
-	if avail < 1+4+2+2 {
-		return false
+// parseUoTPacketFromSlice decodes one complete UoT packet directly from an
+// in-memory slice (e.g. from bufio.Reader.Peek) with zero payload copying.
+// If b does not contain a full packet yet, complete is false and err is nil.
+func parseUoTPacketFromSlice(b []byte) (ap netip.AddrPort, domainTarget string, isIP bool, data []byte, consumed int, complete bool, err error) {
+	if len(b) == 0 {
+		return netip.AddrPort{}, "", false, nil, 0, false, nil
 	}
-	peeked, err := br.Peek(avail)
-	if err != nil || len(peeked) < 1+4+2+2 {
-		return false
-	}
-	var hdrLen int
-	switch peeked[0] {
+	switch b[0] {
 	case protocol.AtypIPv4:
-		hdrLen = 1 + 4 + 2 + 2
+		const hdrLen = 1 + 4 + 2 + 2
+		if len(b) < hdrLen {
+			return netip.AddrPort{}, "", false, nil, 0, false, nil
+		}
+		dataLen := int(binary.BigEndian.Uint16(b[7:9]))
+		total := hdrLen + dataLen
+		if len(b) < total {
+			return netip.AddrPort{}, "", false, nil, 0, false, nil
+		}
+		ip := netip.AddrFrom4([4]byte(b[1:5]))
+		port := binary.BigEndian.Uint16(b[5:7])
+		return netip.AddrPortFrom(ip, port), "", true, b[hdrLen:total], total, true, nil
+
 	case protocol.AtypIPv6:
-		hdrLen = 1 + 16 + 2 + 2
+		const hdrLen = 1 + 16 + 2 + 2
+		if len(b) < hdrLen {
+			return netip.AddrPort{}, "", false, nil, 0, false, nil
+		}
+		dataLen := int(binary.BigEndian.Uint16(b[19:21]))
+		total := hdrLen + dataLen
+		if len(b) < total {
+			return netip.AddrPort{}, "", false, nil, 0, false, nil
+		}
+		ip := netip.AddrFrom16([16]byte(b[1:17])).Unmap()
+		port := binary.BigEndian.Uint16(b[17:19])
+		return netip.AddrPortFrom(ip, port), "", true, b[hdrLen:total], total, true, nil
+
 	case protocol.AtypDomain:
-		hdrLen = 1 + 1 + int(peeked[1]) + 2 + 2
+		if len(b) < 2 {
+			return netip.AddrPort{}, "", false, nil, 0, false, nil
+		}
+		domainLen := int(b[1])
+		hdrLen := 2 + domainLen + 4
+		if len(b) < hdrLen {
+			return netip.AddrPort{}, "", false, nil, 0, false, nil
+		}
+		dataLen := int(binary.BigEndian.Uint16(b[hdrLen-2 : hdrLen]))
+		total := hdrLen + dataLen
+		if len(b) < total {
+			return netip.AddrPort{}, "", false, nil, 0, false, nil
+		}
+		port := binary.BigEndian.Uint16(b[2+domainLen : 2+domainLen+2])
+		var out [272]byte
+		dst := append(out[:0], b[2:2+domainLen]...)
+		dst = append(dst, ':')
+		dst = strconv.AppendUint(dst, uint64(port), 10)
+		return netip.AddrPort{}, string(dst), false, b[hdrLen:total], total, true, nil
+
 	default:
-		return false
+		return netip.AddrPort{}, "", false, nil, 0, false, fmt.Errorf("uot: unknown ATYP: 0x%02x", b[0])
 	}
-	if len(peeked) < hdrLen {
-		return false
-	}
-	dataLen := int(binary.BigEndian.Uint16(peeked[hdrLen-2 : hdrLen]))
-	return len(peeked) >= hdrLen+dataLen
 }
 
 // udpToStreamSingle reads UDP replies one datagram at a time and writes them
-// back as UoT packets.
+// back as UoT packets, using WritePreframedSingle when the underlying stream
+// supports in-place TSUNAMI PSH framing.
 func (r *Relay) udpToStreamSingle() {
+	const framePrefix = protocol.FrameHeaderLen
 	const maxHeader = 1 + 16 + 2 + 2 // 21 bytes for IPv6 header
-	pktBuf := make([]byte, maxHeader+65535)
-	readBuf := pktBuf[maxHeader:]
+	pktBufp := uotSinglePktBufPool.Get().(*[]byte)
+	defer uotSinglePktBufPool.Put(pktBufp)
+	pktBuf := *pktBufp
+	readBuf := pktBuf[framePrefix+maxHeader:]
+	pfWriter, _ := r.stream.(preframedSingleWriter)
+
 	deadlineStep := r.natTimeout / 4
 	if deadlineStep > time.Second {
 		deadlineStep = time.Second
@@ -363,26 +430,32 @@ func (r *Relay) udpToStreamSingle() {
 			continue // drop unsolicited or expired packets
 		}
 
-		// Encode UoT response header right in front of pktBuf[maxHeader:maxHeader+n]
+		// Encode UoT response header right in front of pktBuf[framePrefix+maxHeader:]
 		addr := ap.Addr()
 		var start int
 		if addr.Is4() {
-			start = maxHeader - (1 + 4 + 2 + 2)
+			start = framePrefix + maxHeader - (1 + 4 + 2 + 2)
 			ip4 := addr.As4()
 			pktBuf[start] = protocol.AtypIPv4
 			copy(pktBuf[start+1:start+5], ip4[:])
 			binary.BigEndian.PutUint16(pktBuf[start+5:start+7], ap.Port())
 			binary.BigEndian.PutUint16(pktBuf[start+7:start+9], uint16(n))
 		} else {
-			start = 0
+			start = framePrefix
 			ip16 := addr.As16()
-			pktBuf[0] = protocol.AtypIPv6
-			copy(pktBuf[1:17], ip16[:])
-			binary.BigEndian.PutUint16(pktBuf[17:19], ap.Port())
-			binary.BigEndian.PutUint16(pktBuf[19:21], uint16(n))
+			pktBuf[start] = protocol.AtypIPv6
+			copy(pktBuf[start+1:start+17], ip16[:])
+			binary.BigEndian.PutUint16(pktBuf[start+17:start+19], ap.Port())
+			binary.BigEndian.PutUint16(pktBuf[start+19:start+21], uint16(n))
 		}
 
-		if _, err := r.stream.Write(pktBuf[start : maxHeader+n]); err != nil {
+		end := framePrefix + maxHeader + n
+		payloadLen := end - start
+		if pfWriter != nil && payloadLen <= protocol.AlignedRelayPayloadLen {
+			if err := pfWriter.WritePreframedSingle(pktBuf[start-framePrefix:end], payloadLen); err != nil {
+				return
+			}
+		} else if _, err := r.stream.Write(pktBuf[start:end]); err != nil {
 			return
 		}
 	}

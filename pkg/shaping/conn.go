@@ -120,23 +120,22 @@ type Conn struct {
 	cfg         Config
 
 	// Write side
-	writeMu          sync.Mutex
-	writeCond        *sync.Cond
-	writeWaiters     int
-	writeRing        byteRing
-	writeNotify      chan struct{}
-	writeDone        chan struct{}
-	closedFlag       bool
-	burstBuf         []byte
-	deadlineArmed    bool
-	deadlineRefresh  time.Time
+	writeMu         sync.Mutex
+	writeCond       *sync.Cond
+	writeWaiters    int
+	writeRing       byteRing
+	writeNotify     chan struct{}
+	writeDone       chan struct{}
+	closedFlag      bool
+	burstBuf        []byte
+	deadlineArmed   bool
+	deadlineRefresh time.Time
 
 	// Read side
-	readMu    sync.Mutex
-	readBuf   []byte
-	readOff   int
-	readFrame []byte
-	readHdr   [outerHeaderLen]byte
+	readMu  sync.Mutex
+	readBuf []byte
+	readOff int
+	readHdr [dataHeaderLen]byte
 
 	closeOnce sync.Once
 	closeErr  error
@@ -155,7 +154,6 @@ func Wrap(conn net.Conn, cfg Config) *Conn {
 		writeRing:   newByteRing(initCap),
 		writeNotify: make(chan struct{}, 1),
 		writeDone:   make(chan struct{}),
-		readFrame:   make([]byte, cfg.FrameSize),
 		closed:      make(chan struct{}),
 	}
 	c.writeCond = sync.NewCond(&c.writeMu)
@@ -314,7 +312,7 @@ func (c *Conn) Read(b []byte) (int, error) {
 			}
 		}
 
-		if _, err := io.ReadFull(c.innerReader, c.readHdr[:]); err != nil {
+		if _, err := io.ReadFull(c.innerReader, c.readHdr[:outerHeaderLen]); err != nil {
 			if total > 0 {
 				return total, nil
 			}
@@ -324,48 +322,102 @@ func (c *Conn) Read(b []byte) (int, error) {
 		frameType := c.readHdr[0]
 		bodyLen := int(binary.BigEndian.Uint16(c.readHdr[1:3]))
 
-		if cap(c.readFrame) < bodyLen {
-			c.readFrame = make([]byte, bodyLen)
-		}
-		payload := c.readFrame[:bodyLen]
-		if bodyLen > 0 {
-			if _, err := io.ReadFull(c.innerReader, payload); err != nil {
-				if total > 0 {
-					return total, nil
-				}
-				return 0, err
-			}
-		}
-
 		switch frameType {
 		case frameTypeDummy:
+			if bodyLen > 0 {
+				if _, err := c.innerReader.Discard(bodyLen); err != nil {
+					if total > 0 {
+						return total, nil
+					}
+					return 0, err
+				}
+			}
 			continue
+
 		case frameTypeData:
 			if bodyLen < dataLenField {
+				if bodyLen > 0 {
+					_, _ = c.innerReader.Discard(bodyLen)
+				}
 				if total > 0 {
 					return total, nil
 				}
 				return 0, errInvalidFrame
 			}
-			dataLen := int(binary.BigEndian.Uint16(payload[:dataLenField]))
+			if _, err := io.ReadFull(c.innerReader, c.readHdr[outerHeaderLen:dataHeaderLen]); err != nil {
+				if total > 0 {
+					return total, nil
+				}
+				return 0, err
+			}
+			dataLen := int(binary.BigEndian.Uint16(c.readHdr[outerHeaderLen:dataHeaderLen]))
 			if dataLen > bodyLen-dataLenField {
 				if total > 0 {
 					return total, nil
 				}
 				return 0, errInvalidFrame
 			}
+			padLen := bodyLen - dataLenField - dataLen
 			if dataLen == 0 {
+				if padLen > 0 {
+					if _, err := c.innerReader.Discard(padLen); err != nil {
+						if total > 0 {
+							return total, nil
+						}
+						return 0, err
+					}
+				}
 				continue
 			}
 
-			data := payload[dataLenField : dataLenField+dataLen]
-			n := copy(b[total:], data)
-			total += n
-			if n < len(data) {
-				c.readOff = 0
-				c.readBuf = append(c.readBuf[:0], data[n:]...)
-				return total, nil
+			rem := len(b) - total
+			if dataLen <= rem {
+				if _, err := io.ReadFull(c.innerReader, b[total:total+dataLen]); err != nil {
+					if total > 0 {
+						return total, nil
+					}
+					return 0, err
+				}
+				total += dataLen
+				if padLen > 0 {
+					if _, err := c.innerReader.Discard(padLen); err != nil {
+						return total, nil
+					}
+				}
+				continue
 			}
+
+			// Final frame overflows remaining caller space: read prefix directly
+			// into b and only spill the remainder into c.readBuf.
+			if rem > 0 {
+				if _, err := io.ReadFull(c.innerReader, b[total:total+rem]); err != nil {
+					if total > 0 {
+						return total, nil
+					}
+					return 0, err
+				}
+				total += rem
+			}
+			spill := dataLen - rem
+			if cap(c.readBuf) < spill {
+				c.readBuf = make([]byte, spill)
+			} else {
+				c.readBuf = c.readBuf[:spill]
+			}
+			if _, err := io.ReadFull(c.innerReader, c.readBuf); err != nil {
+				c.readBuf = c.readBuf[:0]
+				c.readOff = 0
+				if total > 0 {
+					return total, nil
+				}
+				return 0, err
+			}
+			c.readOff = 0
+			if padLen > 0 {
+				_, _ = c.innerReader.Discard(padLen)
+			}
+			return total, nil
+
 		default:
 			if total > 0 {
 				return total, nil
@@ -411,28 +463,35 @@ func (c *Conn) writeLoop() {
 
 	wasActive := false
 	for {
-		hasMore, wrote, ok := c.sendDataBurst(payloadCap)
+		hasMore, wrote, writeElapsed, ok := c.sendDataBurst(payloadCap)
 		if !ok {
 			return
 		}
 		if wrote {
 			wasActive = true
 			if hasMore {
-				if paceTimer == nil {
-					paceTimer = time.NewTimer(c.cfg.Interval)
-				} else {
-					paceTimer.Reset(c.cfg.Interval)
-				}
-				select {
-				case <-c.closed:
-					return
-				case <-paceTimer.C:
+				// Account for time already spent blocked in inner.Write so WAN
+				// congestion does not stretch the inter-burst cadence to 2x Interval.
+				rem := c.cfg.Interval - writeElapsed
+				if rem > 0 {
+					if paceTimer == nil {
+						paceTimer = time.NewTimer(rem)
+					} else {
+						paceTimer.Reset(rem)
+					}
+					select {
+					case <-c.closed:
+						return
+					case <-paceTimer.C:
+					}
 				}
 				continue
 			}
-			// Check once more in case data arrived during inner.Write.
-			if c.hasBufferedData() {
+			// Lock-free check in case a writer signaled while inner.Write was running.
+			select {
+			case <-c.writeNotify:
 				continue
+			default:
 			}
 		}
 
@@ -469,12 +528,12 @@ func (c *Conn) hasBufferedData() bool {
 	return n > 0
 }
 
-func (c *Conn) sendDataBurst(payloadCap int) (hasMore bool, wrote bool, ok bool) {
+func (c *Conn) sendDataBurst(payloadCap int) (hasMore bool, wrote bool, writeElapsed time.Duration, ok bool) {
 	c.writeMu.Lock()
 	buffered := c.writeRing.len
 	if buffered == 0 {
 		c.writeMu.Unlock()
-		return false, false, true
+		return false, false, 0, true
 	}
 
 	slots := (buffered + payloadCap - 1) / payloadCap
@@ -487,6 +546,7 @@ func (c *Conn) sendDataBurst(payloadCap int) (hasMore bool, wrote bool, ok bool)
 		c.burstBuf = make([]byte, 0, maxBurstCap)
 	}
 	c.burstBuf = c.burstBuf[:0]
+	padStart, padEnd := 0, 0
 	for i := 0; i < slots; i++ {
 		n := c.writeRing.len
 		if n == 0 {
@@ -517,7 +577,10 @@ func (c *Conn) sendDataBurst(payloadCap int) (hasMore bool, wrote bool, ok bool)
 		binary.BigEndian.PutUint16(frame[3:5], uint16(n))
 		c.writeRing.readCopy(frame[5 : 5+n])
 		if totalLen > minTotal {
-			fillPseudoRandom(frame[minTotal:totalLen])
+			// Only the final partial frame in a burst has tail padding; fill it
+			// after releasing writeMu so writers are not blocked on PRNG work.
+			padStart = start + minTotal
+			padEnd = start + totalLen
 		}
 	}
 	hasMore = c.writeRing.len > 0
@@ -525,6 +588,10 @@ func (c *Conn) sendDataBurst(payloadCap int) (hasMore bool, wrote bool, ok bool)
 		c.writeCond.Broadcast()
 	}
 	c.writeMu.Unlock()
+
+	if padEnd > padStart {
+		fillPseudoRandom(c.burstBuf[padStart:padEnd])
+	}
 
 	timeout := c.cfg.Interval * time.Duration(slots+1)
 	if timeout < defaultWriteTimeout {
@@ -543,7 +610,7 @@ func (c *Conn) sendDataBurst(payloadCap int) (hasMore bool, wrote bool, ok bool)
 		case <-c.closed:
 			_ = c.inner.SetWriteDeadline(time.Time{})
 			c.deadlineArmed = false
-			return false, true, false
+			return false, true, 0, false
 		default:
 		}
 		chunk := len(buf)
@@ -554,12 +621,12 @@ func (c *Conn) sendDataBurst(payloadCap int) (hasMore bool, wrote bool, ok bool)
 			_ = c.inner.SetWriteDeadline(time.Time{})
 			c.deadlineArmed = false
 			c.failClose()
-			return false, true, false
+			return false, true, 0, false
 		}
 		buf = buf[chunk:]
 	}
 
-	return hasMore, true, true
+	return hasMore, true, time.Since(now), true
 }
 
 func (c *Conn) sendIdleChaff() bool {

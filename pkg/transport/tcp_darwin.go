@@ -28,7 +28,3 @@ func applyTCPBuffers(conn *net.TCPConn, cfg *TCPConfig) error {
 	}
 	return nil
 }
-
-func applyLinuxTCPOptions(_ *net.TCPConn, _ *TCPConfig) error {
-	return nil
-}

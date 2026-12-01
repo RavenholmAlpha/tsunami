@@ -1,7 +1,6 @@
 package fronting
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -14,7 +13,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,9 +29,12 @@ const (
 
 	splitServerSmallCap = 4 << 10
 	splitServerMidCap   = 32 << 10
+	splitServerBigCap   = 128 << 10
 	splitServerLargeCap = MaxSplitChunkSize
 
-	splitClientMaxSendBuf  = 12 << 20  // 12 MiB client-side send buffer
+	splitClientMaxSendBuf  = 12 << 20 // 12 MiB client-side send buffer
+	splitClientSmallCap    = 4 << 10
+	splitClientMidCap      = 64 << 10
 	splitClientMaxChunk    = 512 << 10 // 512 KiB per POST chunk (matches MaxSplitChunkSize)
 	splitClientMaxInFlight = 24
 	splitCoalesceDelay     = 300 * time.Microsecond
@@ -52,9 +53,27 @@ var (
 			return &buf
 		},
 	}
+	splitServerBigPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, splitServerBigCap)
+			return &buf
+		},
+	}
 	splitServerLargePool = sync.Pool{
 		New: func() any {
 			buf := make([]byte, splitServerLargeCap)
+			return &buf
+		},
+	}
+	splitClientSmallPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, splitClientSmallCap)
+			return &buf
+		},
+	}
+	splitClientMidPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, splitClientMidCap)
 			return &buf
 		},
 	}
@@ -77,6 +96,8 @@ func getServerSplitChunk(size int) *[]byte {
 		return splitServerSmallPool.Get().(*[]byte)
 	case size <= splitServerMidCap:
 		return splitServerMidPool.Get().(*[]byte)
+	case size <= splitServerBigCap:
+		return splitServerBigPool.Get().(*[]byte)
 	default:
 		return splitServerLargePool.Get().(*[]byte)
 	}
@@ -93,21 +114,46 @@ func recycleServerSplitChunk(poolBuf *[]byte) {
 	case splitServerMidCap:
 		*poolBuf = (*poolBuf)[:splitServerMidCap]
 		splitServerMidPool.Put(poolBuf)
+	case splitServerBigCap:
+		*poolBuf = (*poolBuf)[:splitServerBigCap]
+		splitServerBigPool.Put(poolBuf)
 	case splitServerLargeCap:
 		*poolBuf = (*poolBuf)[:splitServerLargeCap]
 		splitServerLargePool.Put(poolBuf)
 	}
 }
 
+func getClientSplitChunk(want int, pipelining bool) (*[]byte, int) {
+	if !pipelining {
+		if want <= splitClientSmallCap {
+			return splitClientSmallPool.Get().(*[]byte), splitClientSmallCap
+		}
+		if want <= splitClientMidCap {
+			return splitClientMidPool.Get().(*[]byte), splitClientMidCap
+		}
+	}
+	return splitClientChunkPool.Get().(*[]byte), splitClientMaxChunk
+}
+
 func recycleClientSplitChunk(poolBuf *[]byte) {
-	if poolBuf != nil && cap(*poolBuf) >= splitClientMaxChunk {
+	if poolBuf == nil {
+		return
+	}
+	switch cap(*poolBuf) {
+	case splitClientSmallCap:
+		*poolBuf = (*poolBuf)[:splitClientSmallCap]
+		splitClientSmallPool.Put(poolBuf)
+	case splitClientMidCap:
+		*poolBuf = (*poolBuf)[:splitClientMidCap]
+		splitClientMidPool.Put(poolBuf)
+	case splitClientMaxChunk:
 		*poolBuf = (*poolBuf)[:splitClientMaxChunk]
 		splitClientChunkPool.Put(poolBuf)
 	}
 }
 
 // ReadSplitUplinkBody reads a bounded Split-H2 uplink POST body, using tiered
-// pools (4 KiB / 32 KiB / 512 KiB) to avoid slice growth and memory bloat.
+// pools (4 KiB / 32 KiB / 128 KiB / 512 KiB) to avoid slice growth and memory bloat.
 func ReadSplitUplinkBody(body io.Reader, contentLength int64) ([]byte, *[]byte, error) {
 	if contentLength > MaxSplitChunkSize {
 		return nil, nil, fmt.Errorf("fronting: uplink chunk exceeds max size %d", contentLength)
@@ -124,14 +170,37 @@ func ReadSplitUplinkBody(body io.Reader, contentLength int64) ([]byte, *[]byte, 
 		}
 		return data, bufp, nil
 	}
-	data, err := io.ReadAll(io.LimitReader(body, MaxSplitChunkSize+1))
-	if err != nil {
-		return nil, nil, err
+	// Chunked / unknown Content-Length: read into a pooled 512 KiB buffer.
+	bufp := splitServerLargePool.Get().(*[]byte)
+	buf := (*bufp)[:splitServerLargeCap]
+	off := 0
+	for {
+		if off == len(buf) {
+			var extra [1]byte
+			n, err := body.Read(extra[:])
+			if n > 0 {
+				recycleServerSplitChunk(bufp)
+				return nil, nil, errors.New("fronting: uplink chunk exceeds max size")
+			}
+			if err == io.EOF {
+				return buf[:off], bufp, nil
+			}
+			if err != nil {
+				recycleServerSplitChunk(bufp)
+				return nil, nil, err
+			}
+			continue
+		}
+		n, err := body.Read(buf[off:])
+		off += n
+		if err == io.EOF {
+			return buf[:off], bufp, nil
+		}
+		if err != nil {
+			recycleServerSplitChunk(bufp)
+			return nil, nil, err
+		}
 	}
-	if len(data) > MaxSplitChunkSize {
-		return nil, nil, errors.New("fronting: uplink chunk exceeds max size")
-	}
-	return data, nil, nil
 }
 
 // RecycleSplitUplinkBody returns a buffer obtained from ReadSplitUplinkBody if it
@@ -287,8 +356,8 @@ type SplitH2ServerConn struct {
 	pendingTracked   bool
 	pairTimer        *time.Timer
 	writer           http.ResponseWriter
-	flusher          http.Flusher
 	rc               *http.ResponseController
+	flushErr         func() error
 	remote           net.Addr
 	local            net.Addr
 
@@ -296,14 +365,17 @@ type SplitH2ServerConn struct {
 	pending       map[uint64]splitChunk
 	readQueue     []splitChunk
 	readQueueHead int
-	readLeftChunk splitChunk
 	bufferedBytes int
 	spaceWaiters  int
+	spaceCh       chan struct{}
+
+	// Reader-owned leftover state (guards Read copy outside c.mu).
+	readMu        sync.Mutex
+	readLeftChunk splitChunk
 
 	closed             bool
 	closedCh           chan struct{}
 	readNotify         chan struct{}
-	spaceNotify        chan struct{}
 	readTimer          *time.Timer
 	readDeadlineAt     time.Time
 	readDeadlineActive bool
@@ -317,13 +389,13 @@ type SplitH2ServerConn struct {
 
 func newSplitH2ServerConn(reg *SplitSessionRegistry, sid string) *SplitH2ServerConn {
 	return &SplitH2ServerConn{
-		reg:         reg,
-		sid:         sid,
-		closedCh:    make(chan struct{}),
-		readNotify:  make(chan struct{}, 1),
-		spaceNotify: make(chan struct{}, 1),
-		remote:      addrString(""),
-		local:       addrString(""),
+		reg:        reg,
+		sid:        sid,
+		closedCh:   make(chan struct{}),
+		readNotify: make(chan struct{}, 1),
+		spaceCh:    make(chan struct{}),
+		remote:     addrString(""),
+		local:      addrString(""),
 	}
 }
 
@@ -360,8 +432,14 @@ func (c *SplitH2ServerConn) attachDownlink(w http.ResponseWriter, flusher http.F
 	wasPending := c.pendingTracked
 	c.pendingTracked = false
 	c.writer = w
-	c.flusher = flusher
 	c.rc = rc
+	if fe, ok := w.(interface{ FlushError() error }); ok {
+		c.flushErr = fe.FlushError
+	} else if rc != nil {
+		c.flushErr = rc.Flush
+	} else if flusher != nil {
+		c.flushErr = func() error { flusher.Flush(); return nil }
+	}
 	c.remote = remote
 	c.local = local
 	if reqCtx != nil {
@@ -401,9 +479,10 @@ func (c *SplitH2ServerConn) enqueueUplink(ctx context.Context, seq uint64, chunk
 		}
 		if c.bufferedBytes > 0 && c.bufferedBytes+len(chunk.data) > maxSplitUplinkBytes {
 			c.spaceWaiters++
+			waitCh := c.spaceCh
 			c.mu.Unlock()
 			select {
-			case <-c.spaceNotify:
+			case <-waitCh:
 				c.mu.Lock()
 				c.spaceWaiters--
 				c.mu.Unlock()
@@ -475,37 +554,43 @@ func (c *SplitH2ServerConn) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+
+	total := 0
+	if len(c.readLeftChunk.data) > 0 {
+		n := copy(p, c.readLeftChunk.data)
+		c.readLeftChunk.data = c.readLeftChunk.data[n:]
+		if len(c.readLeftChunk.data) == 0 && c.readLeftChunk.poolBuf != nil {
+			recycleServerSplitChunk(c.readLeftChunk.poolBuf)
+			c.readLeftChunk.poolBuf = nil
+		}
+		total += n
+		if total == len(p) {
+			return total, nil
+		}
+	}
+
+	var popped [16]splitChunk
 	for {
 		c.mu.Lock()
 		if c.readExpired.Load() {
 			c.mu.Unlock()
+			if total > 0 {
+				return total, nil
+			}
 			return 0, os.ErrDeadlineExceeded
 		}
-		total := 0
-		poppedQueue := false
-		if len(c.readLeftChunk.data) > 0 {
-			n := copy(p, c.readLeftChunk.data)
-			c.readLeftChunk.data = c.readLeftChunk.data[n:]
-			if len(c.readLeftChunk.data) == 0 && c.readLeftChunk.poolBuf != nil {
-				recycleServerSplitChunk(c.readLeftChunk.poolBuf)
-				c.readLeftChunk.poolBuf = nil
-			}
-			total += n
-		}
-		for total < len(p) && c.readQueueHead < len(c.readQueue) {
+		poppedCount := 0
+		want := len(p) - total
+		for poppedCount < len(popped) && want > 0 && c.readQueueHead < len(c.readQueue) {
 			chunk := c.readQueue[c.readQueueHead]
 			c.readQueue[c.readQueueHead] = splitChunk{}
 			c.readQueueHead++
 			c.bufferedBytes -= len(chunk.data)
-			poppedQueue = true
-
-			n := copy(p[total:], chunk.data)
-			if n < len(chunk.data) {
-				c.readLeftChunk = splitChunk{data: chunk.data[n:], poolBuf: chunk.poolBuf}
-			} else if chunk.poolBuf != nil {
-				recycleServerSplitChunk(chunk.poolBuf)
-			}
-			total += n
+			popped[poppedCount] = chunk
+			poppedCount++
+			want -= len(chunk.data)
 		}
 		if c.readQueueHead == len(c.readQueue) {
 			c.readQueue = c.readQueue[:0]
@@ -516,14 +601,24 @@ func (c *SplitH2ServerConn) Read(p []byte) (int, error) {
 			c.readQueue = c.readQueue[:rem]
 			c.readQueueHead = 0
 		}
-		if total > 0 {
-			notifySpace := poppedQueue && c.spaceWaiters > 0
+		if poppedCount > 0 && c.spaceWaiters > 0 {
+			// Broadcast to all waiting uplinks so an out-of-order waiter never
+			// starves the next expected in-order sequence number.
+			close(c.spaceCh)
+			c.spaceCh = make(chan struct{})
+		}
+		if poppedCount > 0 || total > 0 {
 			c.mu.Unlock()
-			if notifySpace {
-				select {
-				case c.spaceNotify <- struct{}{}:
-				default:
+			for i := 0; i < poppedCount; i++ {
+				chunk := popped[i]
+				n := copy(p[total:], chunk.data)
+				total += n
+				if n < len(chunk.data) {
+					c.readLeftChunk = splitChunk{data: chunk.data[n:], poolBuf: chunk.poolBuf}
+				} else if chunk.poolBuf != nil {
+					recycleServerSplitChunk(chunk.poolBuf)
 				}
+				popped[i] = splitChunk{}
 			}
 			return total, nil
 		}
@@ -549,13 +644,9 @@ func (c *SplitH2ServerConn) Write(p []byte) (int, error) {
 
 	c.writing.Store(true)
 	n, err := c.writer.Write(p)
-	if n > 0 {
-		if c.rc != nil {
-			if fErr := c.rc.Flush(); err == nil && fErr != nil && !errors.Is(fErr, http.ErrNotSupported) {
-				err = fErr
-			}
-		} else if c.flusher != nil {
-			c.flusher.Flush()
+	if n > 0 && c.flushErr != nil {
+		if fErr := c.flushErr(); err == nil && fErr != nil && !errors.Is(fErr, http.ErrNotSupported) {
+			err = fErr
 		}
 	}
 	c.writing.Store(false)
@@ -586,14 +677,17 @@ func (c *SplitH2ServerConn) Close() error {
 		if c.readQueueHead < len(c.readQueue) {
 			queued = c.readQueue[c.readQueueHead:]
 		}
-		leftBuf := c.readLeftChunk.poolBuf
-		c.readLeftChunk = splitChunk{}
 		c.readQueue = nil
 		c.readQueueHead = 0
 		c.bufferedBytes = 0
 		rc := c.rc
 		close(c.closedCh)
 		c.mu.Unlock()
+
+		c.readMu.Lock()
+		leftBuf := c.readLeftChunk.poolBuf
+		c.readLeftChunk = splitChunk{}
+		c.readMu.Unlock()
 
 		if wasPending && c.reg != nil {
 			c.reg.pendingCount.Add(-1)
@@ -623,7 +717,7 @@ func (c *SplitH2ServerConn) Close() error {
 		// Wait for any in-flight ResponseWriter.Write/Flush to finish and clear writer refs.
 		c.writeMu.Lock()
 		c.writer = nil
-		c.flusher = nil
+		c.flushErr = nil
 		c.writeMu.Unlock()
 
 		if c.reg != nil {
@@ -971,7 +1065,7 @@ func (c *SplitH2ClientConn) Write(p []byte) (int, error) {
 		off += chunk
 		curChunks := len(c.sendChunks) - c.sendChunksHead
 		notifySend := prevChunks == 0 || curChunks > prevChunks ||
-			(curChunks == 1 && c.sendChunks[c.sendChunksHead].len >= splitClientMaxChunk)
+			(curChunks == 1 && c.sendChunks[c.sendChunksHead].len >= c.sendChunks[c.sendChunksHead].cap)
 		c.mu.Unlock()
 
 		if notifySend {
@@ -988,6 +1082,7 @@ func (c *SplitH2ClientConn) Write(p []byte) (int, error) {
 type clientSendChunk struct {
 	bufp *[]byte
 	len  int
+	cap  int
 }
 
 func (c *SplitH2ClientConn) appendSendChunksLocked(src []byte) {
@@ -997,11 +1092,12 @@ func (c *SplitH2ClientConn) appendSendChunksLocked(src []byte) {
 		c.sendChunks = c.sendChunks[:rem]
 		c.sendChunksHead = 0
 	}
+	pipelining := c.inFlight.Load() > 0 || c.sendChunksHead < len(c.sendChunks)
 	for len(src) > 0 {
 		if c.sendChunksHead < len(c.sendChunks) {
 			tail := &c.sendChunks[len(c.sendChunks)-1]
-			if tail.len < splitClientMaxChunk {
-				n := copy((*tail.bufp)[tail.len:splitClientMaxChunk], src)
+			if tail.len < tail.cap {
+				n := copy((*tail.bufp)[tail.len:tail.cap], src)
 				tail.len += n
 				c.sendLen += n
 				src = src[n:]
@@ -1010,11 +1106,12 @@ func (c *SplitH2ClientConn) appendSendChunksLocked(src []byte) {
 				}
 			}
 		}
-		bufp := splitClientChunkPool.Get().(*[]byte)
-		n := copy((*bufp)[:splitClientMaxChunk], src)
-		c.sendChunks = append(c.sendChunks, clientSendChunk{bufp: bufp, len: n})
+		bufp, chunkCap := getClientSplitChunk(len(src), pipelining)
+		n := copy((*bufp)[:chunkCap], src)
+		c.sendChunks = append(c.sendChunks, clientSendChunk{bufp: bufp, len: n, cap: chunkCap})
 		c.sendLen += n
 		src = src[n:]
+		pipelining = true
 	}
 }
 
@@ -1024,9 +1121,57 @@ type splitUploadJob struct {
 	n    int
 }
 
+type splitPostBody struct {
+	data []byte
+	off  int
+}
+
+func (b *splitPostBody) Read(p []byte) (int, error) {
+	if b.off >= len(b.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, b.data[b.off:])
+	b.off += n
+	if b.off >= len(b.data) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (b *splitPostBody) Close() error { return nil }
+
+// splitUploadWorker holds per-goroutine reusable HTTP request/header state so
+// each serial upload worker incurs only 1 string allocation per POST instead of ~15.
+type splitUploadWorker struct {
+	req     *http.Request
+	body    splitPostBody
+	dynVals [3]string
+}
+
+func (c *SplitH2ClientConn) newUploadWorker() *splitUploadWorker {
+	hdr := make(http.Header, 14)
+	ApplyBrowserHeaders(hdr, c.fingerprint)
+	hdr["Content-Type"] = hdrOctetStream
+	hdr["Cache-Control"] = hdrCacheNoStore
+	hdr[HeaderSessionID] = c.sidHdr
+	w := &splitUploadWorker{}
+	w.req = (&http.Request{
+		Method:     http.MethodPost,
+		URL:        c.endpoint,
+		Proto:      "HTTP/1.1",
+		ProtoMajor: 1,
+		ProtoMinor: 1,
+		Header:     hdr,
+		Body:       &w.body,
+		Host:       c.host,
+	}).WithContext(c.reqCtx)
+	return w
+}
+
 func (c *SplitH2ClientConn) uploadLoop() {
 	jobCh := make(chan splitUploadJob)
 	var workers int
+	seq0Worker := c.newUploadWorker()
 
 	coalesceTimer := time.NewTimer(splitCoalesceDelay)
 	if !coalesceTimer.Stop() {
@@ -1037,9 +1182,9 @@ func (c *SplitH2ClientConn) uploadLoop() {
 	}
 	defer coalesceTimer.Stop()
 
-	runJob := func(job splitUploadJob) error {
+	runJob := func(w *splitUploadWorker, job splitUploadJob) error {
 		defer c.inFlight.Add(-1)
-		return c.sendChunk(job.seq, job.bufp, job.n)
+		return c.sendChunkWithWorker(w, job.seq, job.bufp, job.n)
 	}
 
 	for {
@@ -1052,7 +1197,7 @@ func (c *SplitH2ClientConn) uploadLoop() {
 		// Send seq == 0 synchronously before pipelining so session creation at
 		// the server always sees seq == 0 before any seq > 0 arrives.
 		if seq == 0 {
-			if err := c.sendChunk(seq, bufp, n); err != nil {
+			if err := c.sendChunkWithWorker(seq0Worker, seq, bufp, n); err != nil {
 				close(jobCh)
 				c.abort(err)
 				return
@@ -1071,12 +1216,13 @@ func (c *SplitH2ClientConn) uploadLoop() {
 		if workers < splitClientMaxInFlight {
 			workers++
 			go func(first splitUploadJob) {
-				if err := runJob(first); err != nil {
+				w := c.newUploadWorker()
+				if err := runJob(w, first); err != nil {
 					c.abort(err)
 					return
 				}
 				for next := range jobCh {
-					if err := runJob(next); err != nil {
+					if err := runJob(w, next); err != nil {
 						c.abort(err)
 						return
 					}
@@ -1109,7 +1255,7 @@ func (c *SplitH2ClientConn) nextUploadChunk(coalesceTimer *time.Timer) (*[]byte,
 			front := c.sendChunks[c.sendChunksHead]
 			// Micro-coalesce partial chunks ONLY while at least one POST is already
 			// in flight (0us added latency on idle/interactive writes and seq == 0).
-			if !coalesced && c.nextSeq > 0 && queuedChunks == 1 && front.len < splitClientMaxChunk && c.inFlight.Load() > 0 {
+			if !coalesced && c.nextSeq > 0 && queuedChunks == 1 && front.len < front.cap && front.cap == splitClientMaxChunk && c.inFlight.Load() > 0 {
 				select {
 				case <-c.sendNotify:
 				default:
@@ -1168,30 +1314,13 @@ func (c *SplitH2ClientConn) nextUploadChunk(coalesceTimer *time.Timer) (*[]byte,
 	}
 }
 
-func (c *SplitH2ClientConn) sendChunk(seq uint64, bufp *[]byte, n int) error {
-	data := (*bufp)[:n]
-	hdr := make(http.Header, 14)
-	ApplyBrowserHeaders(hdr, c.fingerprint)
-	hdr["Content-Type"] = hdrOctetStream
-	hdr["Cache-Control"] = hdrCacheNoStore
-	hdr[HeaderSessionID] = c.sidHdr
-	var seqBuf [20]byte
-	hdr[HeaderStreamSeq] = []string{string(strconv.AppendUint(seqBuf[:0], seq, 10))}
+func (c *SplitH2ClientConn) sendChunkWithWorker(w *splitUploadWorker, seq uint64, bufp *[]byte, n int) error {
+	w.body.data = (*bufp)[:n]
+	w.body.off = 0
+	w.req.ContentLength = int64(n)
+	SignRequestPrepared(w.req, c.key, time.Now(), c.nextRawNonce(), &w.dynVals, &seq)
 
-	req := (&http.Request{
-		Method:        http.MethodPost,
-		URL:           c.endpoint,
-		Proto:         "HTTP/1.1",
-		ProtoMajor:    1,
-		ProtoMinor:    1,
-		Header:        hdr,
-		Body:          io.NopCloser(bytes.NewReader(data)),
-		ContentLength: int64(n),
-		Host:          c.host,
-	}).WithContext(c.reqCtx)
-	SignRequestWithRawNonce(req, c.key, time.Now(), c.nextRawNonce())
-
-	resp, err := c.roundTripper(req)
+	resp, err := c.roundTripper(w.req)
 	if err != nil {
 		return fmt.Errorf("fronting: split h2 uplink seq=%d: %w", seq, err)
 	}
@@ -1202,6 +1331,7 @@ func (c *SplitH2ClientConn) sendChunk(seq uint64, bufp *[]byte, n int) error {
 
 	// Recycle upload chunk buffer only after a completed round-trip so http2 cannot
 	// read from it concurrently after returning an error.
+	w.body.data = nil
 	recycleClientSplitChunk(bufp)
 
 	if resp.StatusCode != http.StatusOK {

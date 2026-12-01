@@ -61,8 +61,14 @@ type Controller struct {
 	pool   *mux.Pool
 
 	// State tracking
-	currentLayer atomic.Int32 // 1 or 2
-	expanding    atomic.Bool
+	currentLayer  atomic.Int32 // 1 or 2
+	expanding     atomic.Bool
+	syncExpanding atomic.Bool
+
+	// Lock-free snapshots of hot config fields for GetSession fast path.
+	modeAuto  atomic.Bool
+	threshold atomic.Int32
+	maxConn   atomic.Int32
 
 	// Cooldown tracking to prevent rapid layer oscillation
 	lastUpgrade   time.Time
@@ -84,6 +90,9 @@ func NewController(config Config, pool *mux.Pool) *Controller {
 		stopCh: make(chan struct{}),
 	}
 	c.currentLayer.Store(1)
+	c.modeAuto.Store(config.Mode == ModeAuto)
+	c.threshold.Store(int32(config.Threshold))
+	c.maxConn.Store(int32(config.MaxConnections))
 
 	if config.Mode == ModeAuto {
 		go c.monitor()
@@ -122,40 +131,49 @@ func (c *Controller) configSnapshot() Config {
 // GetSession returns the best session for a new stream.
 // In Layer 1, returns the single session (multiplexed).
 // In Layer 2, returns the least-loaded session across the pool.
-// When the next stream would cross the threshold on a single session, it expands
-// immediately so the triggering stream lands on a fresh connection, while any
-// additional connections warm in parallel in the background.
+// When the next stream would cross the threshold on a single session with no
+// expansion dial already in flight, it expands immediately so the triggering
+// stream lands on a fresh connection, while concurrent burst streams continue
+// multiplexing without stalling and remaining connections warm in the background.
 func (c *Controller) GetSession() (*protocol.Session, error) {
-	decision, maxConn := c.checkExpansionForNextStream()
+	if !c.modeAuto.Load() {
+		return c.pool.GetOrCreateSession()
+	}
+
+	best, totalStreams, sessionCount, dialing := c.pool.SelectAndStats()
+	if sessionCount == 0 {
+		return c.pool.GetOrCreateSession()
+	}
+
+	maxConn := int(c.maxConn.Load())
+	threshold := int(c.threshold.Load())
+	if sessionCount >= maxConn || totalStreams+1 < threshold {
+		if best != nil {
+			return best, nil
+		}
+		return c.pool.GetOrCreateSession()
+	}
+
+	decision, effMaxConn := c.checkExpansionForNextStream(totalStreams, sessionCount, dialing)
 	switch decision {
 	case expandModeNone:
 		return c.pool.GetOrCreateSession()
 	case expandSync:
-		session, err := c.createExpansionSession(maxConn)
+		session, err := c.createExpansionSession(effMaxConn)
+		c.syncExpanding.Store(false)
 		if err == nil {
-			c.expandAsync(maxConn)
+			c.expandAsync(effMaxConn)
 			return session, nil
 		}
 		log.Printf("tsunami surge: immediate expansion failed: %v", err)
 	case expandAsyncOnly:
-		c.expandAsync(maxConn)
+		c.expandAsync(effMaxConn)
 	}
 
-	layer := c.currentLayer.Load()
-
-	if layer == 1 {
-		// Layer 1: single connection — all streams multiplexed on it
-		return c.pool.GetOrCreateSession()
+	if best != nil {
+		return best, nil
 	}
-
-	// Layer 2: distribute to least-loaded session without blocking
-	session, err := c.pool.GetLeastLoadedSession()
-	if err != nil {
-		// No sessions yet — create the first one
-		return c.pool.GetOrCreateSession()
-	}
-
-	return session, nil
+	return c.pool.GetOrCreateSession()
 }
 
 // CurrentLayer returns the current Surge layer (1 or 2).
@@ -171,6 +189,7 @@ func (c *Controller) ApplyServerSettings(mode Mode, maxConn, threshold int) {
 
 	if mode == ModeNone {
 		c.config.Mode = ModeNone
+		c.modeAuto.Store(false)
 		c.currentLayer.Store(1)
 		return
 	}
@@ -179,9 +198,11 @@ func (c *Controller) ApplyServerSettings(mode Mode, maxConn, threshold int) {
 	}
 	if maxConn > 0 && maxConn < c.config.MaxConnections {
 		c.config.MaxConnections = maxConn
+		c.maxConn.Store(int32(maxConn))
 	}
 	if threshold > 0 {
 		c.config.Threshold = threshold
+		c.threshold.Store(int32(threshold))
 	}
 }
 
@@ -223,8 +244,7 @@ func (c *Controller) evaluate() {
 		return
 	}
 
-	totalStreams := c.pool.ActiveStreamCount()
-	sessionCount := c.pool.SessionCount()
+	_, totalStreams, sessionCount, _ := c.pool.SelectAndStats()
 	currentLayer := c.currentLayer.Load()
 	now := time.Now()
 
@@ -284,7 +304,7 @@ const (
 	expandSync
 )
 
-func (c *Controller) checkExpansionForNextStream() (expandDecision, int) {
+func (c *Controller) checkExpansionForNextStream(totalStreams, sessionCount, dialing int) (expandDecision, int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -292,8 +312,6 @@ func (c *Controller) checkExpansionForNextStream() (expandDecision, int) {
 		return expandModeNone, 0
 	}
 
-	totalStreams := c.pool.ActiveStreamCount()
-	sessionCount := c.pool.SessionCount()
 	maxConn := c.config.MaxConnections
 	if sessionCount >= maxConn || sessionCount == 0 {
 		return expandNone, maxConn
@@ -314,11 +332,11 @@ func (c *Controller) checkExpansionForNextStream() (expandDecision, int) {
 		c.currentLayer.Store(2)
 		c.lastUpgrade = now
 	}
-	// If only 1 session exists and active streams already reached Threshold,
-	// expand immediately so the caller gets an unloaded connection; once 2+
-	// sessions exist or while pre-warming at Threshold-1, expand asynchronously
-	// so caller streams never stall on TLS/H2 handshakes.
-	if sessionCount == 1 && totalStreams >= c.config.Threshold {
+	// If only 1 session exists, active streams already reached Threshold, and no
+	// expansion dial is already in flight, expand immediately for the triggering
+	// stream; concurrent burst streams arriving while dialing reuse session #1
+	// without stalling behind syncExpandMu.
+	if sessionCount == 1 && dialing == 0 && totalStreams >= c.config.Threshold && c.syncExpanding.CompareAndSwap(false, true) {
 		return expandSync, maxConn
 	}
 	return expandAsyncOnly, maxConn
@@ -328,7 +346,7 @@ func (c *Controller) createExpansionSession(maxConn int) (*protocol.Session, err
 	c.syncExpandMu.Lock()
 	defer c.syncExpandMu.Unlock()
 
-	if c.pool.SessionCount() >= maxConn {
+	if c.pool.SessionCount()+c.pool.DialingCount() >= maxConn {
 		return c.pool.GetLeastLoadedSession()
 	}
 

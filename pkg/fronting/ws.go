@@ -151,10 +151,18 @@ type WebSocketConn struct {
 	reader     *bufio.Reader
 	maskWrites bool
 
-	readBuf     []byte
-	readScratch []byte
-	writeMu     sync.Mutex
-	maskRng     *mrand.ChaCha8
+	// Streaming RX state: avoids allocating/copying through a 72 KiB scratch buffer
+	// and parses frame headers directly into hdrScratch with 0 heap allocations.
+	hdrScratch   [14]byte
+	pingBuf      [125]byte
+	frameRem     uint64
+	frameMasked  bool
+	frameMask    [4]byte
+	frameMaskPos int
+
+	writeMu       sync.Mutex
+	maskRng       *mrand.ChaCha8
+	smallWriteBuf [256]byte
 }
 
 // NewWebSocketConn creates a WebSocket net.Conn wrapper.
@@ -172,21 +180,43 @@ func NewWebSocketConn(conn net.Conn, reader *bufio.Reader, maskWrites bool) *Web
 }
 
 func (c *WebSocketConn) Read(p []byte) (int, error) {
-	if len(c.readBuf) > 0 {
-		n := copy(p, c.readBuf)
-		c.readBuf = c.readBuf[n:]
-		return n, nil
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if c.frameRem > 0 {
+		return c.readStreamingPayload(p)
 	}
 	return c.readFrameInto(p)
+}
+
+func (c *WebSocketConn) readStreamingPayload(p []byte) (int, error) {
+	want := len(p)
+	if uint64(want) > c.frameRem {
+		want = int(c.frameRem)
+	}
+	n, err := c.reader.Read(p[:want])
+	if n > 0 {
+		if c.frameMasked {
+			xorMaskBytesOffset(p[:n], c.frameMask, c.frameMaskPos)
+			c.frameMaskPos = (c.frameMaskPos + n) & 3
+		}
+		c.frameRem -= uint64(n)
+		return n, nil
+	}
+	return 0, err
 }
 
 func (c *WebSocketConn) Write(p []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	// Keep each binary frame <= 64 KiB so it always fits wsWriteBufPool on TX,
-	// avoids giant heap allocations when TSUNAMI coalesces multi-stream batches,
-	// and matches browser WebSocket frame sizes.
-	if len(p) <= wsMaxWriteFramePayload {
+	// Align multi-frame coalesced chunks to exact 4×16 KiB TLS records
+	// (65532 B unmasked / 65528 B masked + 4/8 B WS header = 65536 B) so bulk
+	// writes never emit trailing 4 B / 8 B runt TLS records.
+	maxChunk := wsMaxWriteFramePayload - 4
+	if c.maskWrites {
+		maxChunk = wsMaxWriteFramePayload - 8
+	}
+	if len(p) <= maxChunk {
 		if err := c.writeFrame(0x2, p); err != nil {
 			return 0, err
 		}
@@ -194,7 +224,7 @@ func (c *WebSocketConn) Write(p []byte) (int, error) {
 	}
 	written := 0
 	for written < len(p) {
-		end := written + wsMaxWriteFramePayload
+		end := written + maxChunk
 		if end > len(p) {
 			end = len(p)
 		}
@@ -223,31 +253,25 @@ func (c *WebSocketConn) SetWriteDeadline(t time.Time) error {
 
 func (c *WebSocketConn) readFrameInto(p []byte) (int, error) {
 	for {
-		b1, err := c.reader.ReadByte()
-		if err != nil {
+		if _, err := io.ReadFull(c.reader, c.hdrScratch[:2]); err != nil {
 			return 0, err
 		}
-		b2, err := c.reader.ReadByte()
-		if err != nil {
-			return 0, err
-		}
+		b1, b2 := c.hdrScratch[0], c.hdrScratch[1]
 
 		opcode := b1 & 0x0f
 		masked := b2&0x80 != 0
 		length := uint64(b2 & 0x7f)
 		switch length {
 		case 126:
-			var ext [2]byte
-			if _, err := io.ReadFull(c.reader, ext[:]); err != nil {
+			if _, err := io.ReadFull(c.reader, c.hdrScratch[2:4]); err != nil {
 				return 0, err
 			}
-			length = uint64(binary.BigEndian.Uint16(ext[:]))
+			length = uint64(binary.BigEndian.Uint16(c.hdrScratch[2:4]))
 		case 127:
-			var ext [8]byte
-			if _, err := io.ReadFull(c.reader, ext[:]); err != nil {
+			if _, err := io.ReadFull(c.reader, c.hdrScratch[2:10]); err != nil {
 				return 0, err
 			}
-			length = binary.BigEndian.Uint64(ext[:])
+			length = binary.BigEndian.Uint64(c.hdrScratch[2:10])
 		}
 		if length > 16*1024*1024 {
 			return 0, fmt.Errorf("fronting: websocket frame too large")
@@ -255,56 +279,45 @@ func (c *WebSocketConn) readFrameInto(p []byte) (int, error) {
 
 		var mask [4]byte
 		if masked {
-			if _, err := io.ReadFull(c.reader, mask[:]); err != nil {
+			if _, err := io.ReadFull(c.reader, c.hdrScratch[10:14]); err != nil {
 				return 0, err
 			}
-		}
-
-		// Zero-copy RX fast path: read and unmask data frames directly into caller's p
-		// whenever the entire frame fits, avoiding readScratch allocation and a 2nd copy.
-		if (opcode == 0x0 || opcode == 0x1 || opcode == 0x2) && length > 0 && length <= uint64(len(p)) {
-			dst := p[:length]
-			if _, err := io.ReadFull(c.reader, dst); err != nil {
-				return 0, err
-			}
-			if masked {
-				xorMaskBytes(dst, mask)
-			}
-			return int(length), nil
-		}
-
-		var payload []byte
-		if length <= wsPooledFrameBufCap {
-			if cap(c.readScratch) < int(length) {
-				c.readScratch = make([]byte, wsPooledFrameBufCap)
-			}
-			payload = c.readScratch[:length]
-		} else {
-			payload = make([]byte, length)
-		}
-		if _, err := io.ReadFull(c.reader, payload); err != nil {
-			return 0, err
-		}
-		if masked {
-			xorMaskBytes(payload, mask)
+			mask = [4]byte{c.hdrScratch[10], c.hdrScratch[11], c.hdrScratch[12], c.hdrScratch[13]}
 		}
 
 		switch opcode {
 		case 0x0, 0x1, 0x2:
-			if len(payload) == 0 {
+			if length == 0 {
 				continue
 			}
-			n := copy(p, payload)
-			c.readBuf = payload[n:]
-			return n, nil
+			c.frameRem = length
+			c.frameMasked = masked
+			c.frameMask = mask
+			c.frameMaskPos = 0
+			return c.readStreamingPayload(p)
 		case 0x8:
+			if length > 0 && length <= uint64(len(c.pingBuf)) {
+				_, _ = io.ReadFull(c.reader, c.pingBuf[:length])
+			}
 			return 0, io.EOF
-		case 0x9:
-			c.writeMu.Lock()
-			_ = c.writeFrame(0xA, payload)
-			c.writeMu.Unlock()
-		case 0xA:
-			continue
+		case 0x9, 0xA:
+			if length > uint64(len(c.pingBuf)) {
+				return 0, fmt.Errorf("fronting: websocket control frame too large")
+			}
+			payload := c.pingBuf[:length]
+			if length > 0 {
+				if _, err := io.ReadFull(c.reader, payload); err != nil {
+					return 0, err
+				}
+				if masked {
+					xorMaskBytes(payload, mask)
+				}
+			}
+			if opcode == 0x9 {
+				c.writeMu.Lock()
+				_ = c.writeFrame(0xA, payload)
+				c.writeMu.Unlock()
+			}
 		default:
 			return 0, fmt.Errorf("fronting: unsupported websocket opcode 0x%x", opcode)
 		}
@@ -345,7 +358,9 @@ func (c *WebSocketConn) writeFrame(opcode byte, payload []byte) error {
 	totalLen := len(header) + payloadLen
 	var bufp *[]byte
 	var frame []byte
-	if totalLen <= wsPooledFrameBufCap {
+	if totalLen <= len(c.smallWriteBuf) {
+		frame = c.smallWriteBuf[:totalLen]
+	} else if totalLen <= wsPooledFrameBufCap {
 		bufp = wsWriteBufPool.Get().(*[]byte)
 		frame = (*bufp)[:totalLen]
 	} else {
@@ -364,6 +379,13 @@ func (c *WebSocketConn) writeFrame(opcode byte, payload []byte) error {
 		wsWriteBufPool.Put(bufp)
 	}
 	return err
+}
+
+func xorMaskBytesOffset(b []byte, mask [4]byte, off int) {
+	if off &= 3; off != 0 {
+		mask = [4]byte{mask[off], mask[(off+1)&3], mask[(off+2)&3], mask[(off+3)&3]}
+	}
+	xorMaskBytes(b, mask)
 }
 
 func xorMaskBytes(b []byte, mask [4]byte) {

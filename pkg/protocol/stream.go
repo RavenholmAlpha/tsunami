@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -46,53 +48,65 @@ type Stream struct {
 	priority uint8
 
 	// Receive side: non-blocking bounded ring queue so RunEventLoop never stalls on a slow consumer.
-	recvMu        sync.Mutex
-	recvRing      []recvChunk
-	recvHead      int
-	recvCount     int
-	recvBytes     int
-	maxRecvBytes  int
-	recvEOF       bool
-	recvErr       error
-	readNotify    chan struct{}
-	recvLeftChunk recvChunk // leftover from partial reads
+	recvMu                sync.Mutex
+	recvRing              []recvChunk
+	recvInline            [4]recvChunk
+	recvHead              int
+	recvCount             int
+	recvBytes             int
+	maxRecvBytes          int
+	recvEOF               bool
+	recvErr               error
+	readWaiting           bool
+	readNotify            chan struct{}
+	readDeadline          time.Time
+	readTimer             *time.Timer // reader-owned reusable deadline timer (0 alloc on FastOpen)
+	recvLeftChunk         recvChunk   // leftover from partial reads
+	unackedRead           atomic.Int64
+	windowUpdateThreshold atomic.Int64
+	bytesRead             atomic.Int64
+	_                     [40]byte // separate RX atomics from TX atomics
+
+	// Send side: lock-free per-stream sliding-window flow control & padding fast-path state.
+	flowControl    atomic.Bool
+	sendWindow     atomic.Int64
+	sendWaiting    atomic.Bool
+	sendWinNotify  chan struct{}
+	paddingDoneGen atomic.Uint32
+	bytesWritten   atomic.Int64
 
 	// Open / close lifecycle.
 	doneCh      chan struct{} // closed when stream is done, unblocks reads and writers
-	openResult  chan error    // resolved by SYNACK for locally initiated streams
+	openResult  chan error    // allocated only when caller waits for SYNACK (!fastOpen)
 	openOnce    sync.Once
 	readBufOnce sync.Once
-
-	// Per-stream sliding-window flow control (when negotiated).
-	flowControl           atomic.Bool
-	sendMu                sync.Mutex
-	sendWindow            int64
-	sendWinNotify         chan struct{}
-	unackedRead           atomic.Int64
-	windowUpdateThreshold atomic.Int64
 
 	// State.
 	closed      atomic.Bool
 	localClosed atomic.Bool
 	closeMu     sync.Mutex
-
-	// Flow tracking.
-	bytesRead    atomic.Int64
-	bytesWritten atomic.Int64
 }
 
-// newStream creates a new stream within a session.
+// newStream creates a new stream within a session (allocating openResult for tests/legacy callers).
 func newStream(id uint32, session *Session) *Stream {
-	return &Stream{
+	return newStreamWithOpen(id, session, true)
+}
+
+func newStreamWithOpen(id uint32, session *Session, needOpenResult bool) *Stream {
+	s := &Stream{
 		id:            id,
 		session:       session,
 		priority:      DefaultStreamPriority,
 		maxRecvBytes:  DefaultMaxStreamRecvBytes,
 		readNotify:    make(chan struct{}, 1),
 		doneCh:        make(chan struct{}),
-		openResult:    make(chan error, 1),
 		sendWinNotify: make(chan struct{}, 1),
 	}
+	s.recvRing = s.recvInline[:]
+	if needOpenResult {
+		s.openResult = make(chan error, 1)
+	}
+	return s
 }
 
 func (s *Stream) initFlowControl(localWindow, remoteWindow int) {
@@ -102,10 +116,8 @@ func (s *Stream) initFlowControl(localWindow, remoteWindow int) {
 	if remoteWindow <= 0 {
 		remoteWindow = DefaultStreamWindow
 	}
-	s.sendMu.Lock()
-	s.sendWindow = int64(remoteWindow)
+	s.sendWindow.Store(int64(remoteWindow))
 	s.flowControl.Store(true)
-	s.sendMu.Unlock()
 
 	thresh := int64(localWindow) / 4
 	if thresh < 1 {
@@ -129,6 +141,9 @@ func (s *Stream) setMaxRecvBytes(limit int) {
 }
 
 func (s *Stream) waitForOpen(timeout time.Duration) error {
+	if s.openResult == nil {
+		return nil
+	}
 	// Prefer an already delivered SYNACK result over doneCh. Rejection closes
 	// the stream as part of cleanup, but callers still need the rejection cause.
 	select {
@@ -155,6 +170,9 @@ func (s *Stream) waitForOpen(timeout time.Duration) error {
 }
 
 func (s *Stream) resolveOpen(err error) {
+	if s.openResult == nil {
+		return
+	}
 	s.openOnce.Do(func() {
 		s.openResult <- err
 	})
@@ -171,6 +189,63 @@ func (s *Stream) closeReadBuf() {
 // ID returns the stream identifier.
 func (s *Stream) ID() uint32 {
 	return s.id
+}
+
+// SetReadDeadline sets the read deadline for Read/WriteTo calls on this stream.
+// Passing the zero time clears the deadline.
+func (s *Stream) SetReadDeadline(t time.Time) error {
+	s.recvMu.Lock()
+	s.readDeadline = t
+	notify := s.readWaiting
+	s.readWaiting = false
+	s.recvMu.Unlock()
+	if notify {
+		select {
+		case s.readNotify <- struct{}{}:
+		default:
+		}
+	}
+	return nil
+}
+
+func (s *Stream) waitReadable(dl time.Time) error {
+	if !dl.IsZero() {
+		remaining := time.Until(dl)
+		if remaining <= 0 {
+			return os.ErrDeadlineExceeded
+		}
+		if s.readTimer == nil {
+			s.readTimer = time.NewTimer(remaining)
+		} else {
+			s.readTimer.Reset(remaining)
+		}
+		select {
+		case <-s.readNotify:
+			if !s.readTimer.Stop() {
+				select {
+				case <-s.readTimer.C:
+				default:
+				}
+			}
+			return nil
+		case <-s.readTimer.C:
+			return os.ErrDeadlineExceeded
+		case <-s.doneCh:
+			if !s.readTimer.Stop() {
+				select {
+				case <-s.readTimer.C:
+				default:
+				}
+			}
+			return nil
+		}
+	}
+	select {
+	case <-s.readNotify:
+		return nil
+	case <-s.doneCh:
+		return nil
+	}
 }
 
 // Read reads data from the stream, implementing io.Reader.
@@ -202,6 +277,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 	for {
 		s.recvMu.Lock()
 		if s.localClosed.Load() {
+			s.readWaiting = false
 			s.recvMu.Unlock()
 			if total > 0 {
 				s.bytesRead.Add(int64(total))
@@ -221,6 +297,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 			want -= len(chunk.data)
 		}
 		if poppedCount > 0 || total > 0 {
+			s.readWaiting = false
 			s.recvMu.Unlock()
 			for i := 0; i < poppedCount; i++ {
 				chunk := popped[i]
@@ -238,23 +315,153 @@ func (s *Stream) Read(p []byte) (int, error) {
 		}
 		if s.recvErr != nil {
 			err := s.recvErr
+			s.readWaiting = false
 			s.recvMu.Unlock()
 			return 0, err
 		}
 		if s.recvEOF || s.closed.Load() {
+			s.readWaiting = false
 			s.recvMu.Unlock()
 			return 0, io.EOF
 		}
+		dl := s.readDeadline
+		s.readWaiting = true
 		s.recvMu.Unlock()
 
-		select {
-		case <-s.readNotify:
-		case <-s.doneCh:
+		if err := s.waitReadable(dl); err != nil {
+			return 0, err
+		}
+	}
+}
+
+// WriteTo writes received stream chunks directly into w, implementing io.WriterTo.
+// Single chunks are written directly from their pooled receive buffer with zero
+// user-space copies; multi-chunk bursts use net.Buffers for vectored writev.
+func (s *Stream) WriteTo(w io.Writer) (int64, error) {
+	return s.WriteToObserved(w, nil)
+}
+
+// WriteToObserved writes received stream chunks directly into w like WriteTo,
+// invoking onWrite after each delivered chunk/batch so traffic accounting and
+// rate limiting can stay incremental without wrapping w and losing TCP writev.
+func (s *Stream) WriteToObserved(w io.Writer, onWrite func(int) error) (int64, error) {
+	var totalWritten int64
+	if len(s.recvLeftChunk.data) > 0 {
+		nw, ew := w.Write(s.recvLeftChunk.data)
+		totalWritten += int64(nw)
+		if nw > 0 {
+			s.bytesRead.Add(int64(nw))
+			s.maybeSendWindowUpdate(nw)
+		}
+		if nw < len(s.recvLeftChunk.data) {
+			s.recvLeftChunk.data = s.recvLeftChunk.data[nw:]
+			if nw > 0 && onWrite != nil {
+				if obsErr := onWrite(nw); obsErr != nil {
+					return totalWritten, obsErr
+				}
+			}
+			if ew == nil {
+				ew = io.ErrShortWrite
+			}
+			return totalWritten, ew
+		}
+		if s.recvLeftChunk.poolBuf != nil {
+			putRecvPayloadBuf(s.recvLeftChunk.poolBuf)
+		}
+		s.recvLeftChunk = recvChunk{}
+		if nw > 0 && onWrite != nil {
+			if obsErr := onWrite(nw); obsErr != nil {
+				return totalWritten, obsErr
+			}
+		}
+		if ew != nil {
+			return totalWritten, ew
+		}
+	}
+
+	var popped [16]recvChunk
+	var iov [16][]byte
+	for {
+		s.recvMu.Lock()
+		if s.localClosed.Load() {
+			s.readWaiting = false
+			s.recvMu.Unlock()
+			return totalWritten, ErrStreamClosed
+		}
+		poppedCount := 0
+		for poppedCount < len(popped) && s.recvCount > 0 {
+			chunk := s.popRecvLocked()
+			s.recvBytes -= len(chunk.data)
+			popped[poppedCount] = chunk
+			poppedCount++
+		}
+		if poppedCount > 0 {
+			s.readWaiting = false
+			s.recvMu.Unlock()
+
+			var batchWritten int64
+			var writeErr error
+			if poppedCount == 1 {
+				nw, ew := w.Write(popped[0].data)
+				batchWritten = int64(nw)
+				writeErr = ew
+				if writeErr == nil && nw < len(popped[0].data) {
+					writeErr = io.ErrShortWrite
+				}
+			} else {
+				for i := 0; i < poppedCount; i++ {
+					iov[i] = popped[i].data
+				}
+				bufs := net.Buffers(iov[:poppedCount])
+				batchWritten, writeErr = bufs.WriteTo(w)
+			}
+			for i := 0; i < poppedCount; i++ {
+				if popped[i].poolBuf != nil {
+					putRecvPayloadBuf(popped[i].poolBuf)
+				}
+				popped[i] = recvChunk{}
+				iov[i] = nil
+			}
+			if batchWritten > 0 {
+				totalWritten += batchWritten
+				s.bytesRead.Add(batchWritten)
+				s.maybeSendWindowUpdate(int(batchWritten))
+				if onWrite != nil {
+					if obsErr := onWrite(int(batchWritten)); obsErr != nil {
+						return totalWritten, obsErr
+					}
+				}
+			}
+			if writeErr != nil {
+				return totalWritten, writeErr
+			}
+			continue
+		}
+		if s.recvErr != nil {
+			err := s.recvErr
+			s.readWaiting = false
+			s.recvMu.Unlock()
+			return totalWritten, err
+		}
+		if s.recvEOF || s.closed.Load() {
+			s.readWaiting = false
+			s.recvMu.Unlock()
+			return totalWritten, nil
+		}
+		dl := s.readDeadline
+		s.readWaiting = true
+		s.recvMu.Unlock()
+
+		if err := s.waitReadable(dl); err != nil {
+			return totalWritten, err
 		}
 	}
 }
 
 func (s *Stream) pushRecvLocked(ch recvChunk) {
+	if len(s.recvRing) == 0 {
+		s.recvRing = s.recvInline[:]
+	}
 	if s.recvCount == len(s.recvRing) {
 		newCap := len(s.recvRing) * 2
 		if newCap < 16 {
@@ -264,6 +471,7 @@ func (s *Stream) pushRecvLocked(ch recvChunk) {
 		for i := 0; i < s.recvCount; i++ {
 			newRing[i] = s.recvRing[(s.recvHead+i)%len(s.recvRing)]
 		}
+		s.recvInline = [4]recvChunk{}
 		s.recvRing = newRing
 		s.recvHead = 0
 	}
@@ -315,13 +523,12 @@ func (s *Stream) addSendWindow(delta int64) {
 	if delta <= 0 {
 		return
 	}
-	s.sendMu.Lock()
-	s.sendWindow += delta
-	s.sendMu.Unlock()
-
-	select {
-	case s.sendWinNotify <- struct{}{}:
-	default:
+	prev := s.sendWindow.Add(delta) - delta
+	if prev <= 0 || s.sendWaiting.Swap(false) {
+		select {
+		case s.sendWinNotify <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -329,20 +536,22 @@ func (s *Stream) acquireSendWindow(want int) (enabled bool, grant int) {
 	if !s.flowControl.Load() {
 		return false, want
 	}
-	s.sendMu.Lock()
-	defer s.sendMu.Unlock()
-	if s.sendWindow <= 0 {
-		return true, 0
+	for {
+		cur := s.sendWindow.Load()
+		if cur <= 0 {
+			return true, 0
+		}
+		g := int64(want)
+		if g > cur {
+			g = cur
+		}
+		if g > maxWriteBatch {
+			g = maxWriteBatch
+		}
+		if s.sendWindow.CompareAndSwap(cur, cur-g) {
+			return true, int(g)
+		}
 	}
-	g := int64(want)
-	if g > s.sendWindow {
-		g = s.sendWindow
-	}
-	if g > maxWriteBatch {
-		g = maxWriteBatch
-	}
-	s.sendWindow -= g
-	return true, int(g)
 }
 
 // Write writes data to the stream by sending cmdPSH frames, implementing io.Writer.
@@ -362,7 +571,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 		// Legacy / flow-control-disabled path: batch all frames in a single write.
 		var err error
 		if direct {
-			err = s.session.writePSHData(s.id, p)
+			err = s.session.writePSHData(s, p)
 		} else {
 			err = s.session.writeFrames(buildPSHFrames(s.id, p))
 		}
@@ -379,11 +588,18 @@ func (s *Stream) Write(p []byte) (int, error) {
 			if s.closed.Load() {
 				return off, ErrStreamClosed
 			}
+			s.sendWaiting.Store(true)
+			_, grant = s.acquireSendWindow(len(p) - off)
+			if grant > 0 {
+				s.sendWaiting.Store(false)
+				continue
+			}
 			select {
 			case <-s.sendWinNotify:
 			case <-s.doneCh:
 				return off, ErrStreamClosed
 			}
+			s.sendWaiting.Store(false)
 			_, grant = s.acquireSendWindow(len(p) - off)
 			continue
 		}
@@ -391,7 +607,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 		chunk := p[off : off+grant]
 		var err error
 		if direct {
-			err = s.session.writePSHData(s.id, chunk)
+			err = s.session.writePSHData(s, chunk)
 		} else {
 			err = s.session.writeFrames(buildPSHFrames(s.id, chunk))
 		}
@@ -428,16 +644,23 @@ func (s *Stream) WritePreframedSingle(framed []byte, payloadLen int) error {
 		if s.closed.Load() {
 			return ErrStreamClosed
 		}
+		s.sendWaiting.Store(true)
+		_, grant = s.acquireSendWindow(payloadLen)
+		if grant > 0 {
+			s.sendWaiting.Store(false)
+			break
+		}
 		select {
 		case <-s.sendWinNotify:
 		case <-s.doneCh:
 			return ErrStreamClosed
 		}
+		s.sendWaiting.Store(false)
 		_, grant = s.acquireSendWindow(payloadLen)
 	}
 	if fc && grant < payloadLen {
 		if grant > 0 {
-			s.addSendWindow(int64(grant))
+			s.sendWindow.Add(int64(grant))
 		}
 		_, err := s.Write(framed[FrameHeaderLen:])
 		return err
@@ -446,7 +669,7 @@ func (s *Stream) WritePreframedSingle(framed []byte, payloadLen int) error {
 	framed[0] = byte(CmdPSH)
 	binary.BigEndian.PutUint32(framed[1:5], s.id)
 	binary.BigEndian.PutUint16(framed[5:7], uint16(payloadLen))
-	if err := s.session.writePSHPreframed(s.id, framed, payloadLen); err != nil {
+	if err := s.session.writePSHPreframed(s, framed, payloadLen); err != nil {
 		return err
 	}
 	s.bytesWritten.Add(int64(payloadLen))
@@ -503,6 +726,7 @@ func (s *Stream) drainRecvPool() {
 		ch := s.popRecvLocked()
 		putRecvPayloadBuf(ch.poolBuf)
 	}
+	s.recvInline = [4]recvChunk{}
 	s.recvRing = nil
 	s.recvHead = 0
 	s.recvCount = 0
@@ -563,11 +787,15 @@ func (s *Stream) deliverDataPooled(data []byte, poolBuf *[]byte) error {
 	}
 	s.pushRecvLocked(recvChunk{data: data, poolBuf: poolBuf})
 	s.recvBytes += len(data)
+	notify := s.readWaiting
+	s.readWaiting = false
 	s.recvMu.Unlock()
 
-	select {
-	case s.readNotify <- struct{}{}:
-	default:
+	if notify {
+		select {
+		case s.readNotify <- struct{}{}:
+		default:
+		}
 	}
 	return nil
 }

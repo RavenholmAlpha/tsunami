@@ -17,10 +17,3 @@ func applyTCPBuffers(conn *net.TCPConn, cfg *TCPConfig) error {
 	}
 	return nil
 }
-
-// applyLinuxTCPOptions is a no-op on non-Linux platforms.
-// BBR and advanced TCP tuning are Linux-specific features.
-func applyLinuxTCPOptions(conn *net.TCPConn, cfg *TCPConfig) error {
-	// No platform-specific tuning available on this OS
-	return nil
-}

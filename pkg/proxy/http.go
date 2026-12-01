@@ -81,6 +81,12 @@ func (h *HTTPProxyServer) Addr() net.Addr {
 	return nil
 }
 
+var httpRespReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, 32*1024)
+	},
+}
+
 var hopByHopHeaders = []string{
 	"Connection",
 	"Proxy-Connection",
@@ -179,28 +185,22 @@ func (h *HTTPProxyServer) handleConnect(conn net.Conn, br *bufio.Reader, req *ht
 		src = io.MultiReader(io.LimitReader(br, int64(br.Buffered())), conn)
 	}
 
-	// Bidirectional relay
-	var wg sync.WaitGroup
-	wg.Add(2)
-
+	// Bidirectional relay: Stream → client uses Stream.WriteTo (zero-copy +
+	// writev) on a helper goroutine while client → Stream runs inline.
+	downDone := make(chan struct{})
 	go func() {
-		defer wg.Done()
-		_, _ = protocol.CopyToStream(stream, src)
-		stream.Close()
-	}()
-
-	go func() {
-		defer wg.Done()
-		bufp := protocol.RelayBufPool.Get().(*[]byte)
-		io.CopyBuffer(conn, stream, *bufp)
-		protocol.RelayBufPool.Put(bufp)
+		defer close(downDone)
+		_, _ = io.Copy(conn, stream)
 		if tc, ok := conn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	}()
 
-	wg.Wait()
+	_, _ = protocol.CopyToStream(stream, src)
+	_ = stream.Close()
+
+	<-downDone
 }
 
 // handleHTTP forwards a single plain HTTP request over its own TSUNAMI stream
@@ -255,7 +255,13 @@ func (h *HTTPProxyServer) handleHTTP(conn net.Conn, req *http.Request) bool {
 		return false
 	}
 
-	streamReader := bufio.NewReader(stream)
+	streamReader := httpRespReaderPool.Get().(*bufio.Reader)
+	streamReader.Reset(stream)
+	defer func() {
+		streamReader.Reset(nil)
+		httpRespReaderPool.Put(streamReader)
+	}()
+
 	resp, err := http.ReadResponse(streamReader, outReq)
 	if err != nil {
 		_, _ = fmt.Fprintf(conn, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
@@ -271,23 +277,17 @@ func (h *HTTPProxyServer) handleHTTP(conn net.Conn, req *http.Request) bool {
 		if streamReader.Buffered() > 0 {
 			srcStream = io.MultiReader(io.LimitReader(streamReader, int64(streamReader.Buffered())), stream)
 		}
-		var wg sync.WaitGroup
-		wg.Add(2)
+		downDone := make(chan struct{})
 		go func() {
-			defer wg.Done()
-			_, _ = protocol.CopyToStream(stream, conn)
-			_ = stream.Close()
-		}()
-		go func() {
-			defer wg.Done()
-			bufp := protocol.RelayBufPool.Get().(*[]byte)
-			_, _ = io.CopyBuffer(conn, srcStream, *bufp)
-			protocol.RelayBufPool.Put(bufp)
+			defer close(downDone)
+			_, _ = io.Copy(conn, srcStream)
 			if tc, ok := conn.(*net.TCPConn); ok {
 				_ = tc.CloseWrite()
 			}
 		}()
-		wg.Wait()
+		_, _ = protocol.CopyToStream(stream, conn)
+		_ = stream.Close()
+		<-downDone
 		return false
 	}
 

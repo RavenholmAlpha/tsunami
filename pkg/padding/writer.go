@@ -19,42 +19,72 @@ const maxTrackedStreams = 1024
 
 // streamState is the padding epoch of a single data stream.
 type streamState struct {
-	idx        int       // number of data writes seen for this stream
-	bytes      int64     // bytes written for this stream (payload + padding)
-	insertedAt time.Time // used to prune the oldest entries
-	seq        uint64    // tie-breaker when timestamps are equal
-	ready      bool      // true once permanently past handshake padding under current scheme
+	idx   int    // number of data writes seen for this stream
+	bytes int64  // bytes written for this stream (payload + padding)
+	seq   uint64 // monotonic insertion order used to prune oldest entries
+	ready bool   // true once permanently past handshake padding under current scheme
 }
 
-// paddingEncodeBufPool pools temporary frame-serialization and padding assembly
-// buffers across sessions so idle sessions pin zero large scratch memory while
-// active sessions stay allocation-free.
-var paddingEncodeBufPool = sync.Pool{
-	New: func() any {
-		buf := make([]byte, 0, 16*1024)
-		return &buf
-	},
-}
+const (
+	paddingPoolTier16K  = 16 * 1024
+	paddingPoolTier64K  = protocol.FrameHeaderLen + protocol.MaxFrameDataLen
+	paddingPoolTier264K = maxReusableRawBuf
+)
+
+// Tiered temporary frame-serialization and padding assembly pools so idle
+// sessions pin zero large scratch memory while 16K/64K/264K writes never
+// churn or cross-pollute each other's buffer capacities.
+var (
+	paddingBufPool16K = sync.Pool{
+		New: func() any {
+			buf := make([]byte, 0, paddingPoolTier16K)
+			return &buf
+		},
+	}
+	paddingBufPool64K = sync.Pool{
+		New: func() any {
+			buf := make([]byte, 0, paddingPoolTier64K)
+			return &buf
+		},
+	}
+	paddingBufPool264K = sync.Pool{
+		New: func() any {
+			buf := make([]byte, 0, paddingPoolTier264K)
+			return &buf
+		},
+	}
+)
 
 func getPaddingBuf(minCap int) (*[]byte, []byte) {
-	if minCap > maxReusableRawBuf {
+	switch {
+	case minCap <= paddingPoolTier16K:
+		bufp := paddingBufPool16K.Get().(*[]byte)
+		return bufp, (*bufp)[:0]
+	case minCap <= paddingPoolTier64K:
+		bufp := paddingBufPool64K.Get().(*[]byte)
+		return bufp, (*bufp)[:0]
+	case minCap <= paddingPoolTier264K:
+		bufp := paddingBufPool264K.Get().(*[]byte)
+		return bufp, (*bufp)[:0]
+	default:
 		return nil, make([]byte, 0, minCap)
 	}
-	bufp := paddingEncodeBufPool.Get().(*[]byte)
-	buf := *bufp
-	if cap(buf) < minCap {
-		buf = make([]byte, 0, minCap)
-	}
-	return bufp, buf[:0]
 }
 
 func putPaddingBuf(bufp *[]byte, buf []byte) {
 	if bufp == nil {
 		return
 	}
-	if cap(buf) <= maxReusableRawBuf {
+	switch cap(buf) {
+	case paddingPoolTier16K:
 		*bufp = buf[:0]
-		paddingEncodeBufPool.Put(bufp)
+		paddingBufPool16K.Put(bufp)
+	case paddingPoolTier64K:
+		*bufp = buf[:0]
+		paddingBufPool64K.Put(bufp)
+	case paddingPoolTier264K:
+		*bufp = buf[:0]
+		paddingBufPool264K.Put(bufp)
 	}
 }
 
@@ -79,6 +109,7 @@ type Writer struct {
 	// Lock-free / leaf-locked steady-state cache so Session can check whether
 	// a stream is past its handshake padding epoch without blocking on pw.mu
 	// while a TLS/H2 write is in flight. Lock order: pw.mu -> pw.readyMu.
+	schemeGen        atomic.Uint32
 	noStreamPadding  atomic.Bool
 	hasPendingForget atomic.Bool
 	readyMu          sync.RWMutex
@@ -104,8 +135,16 @@ func NewWriterForRole(w io.Writer, scheme *Scheme, role Role) *Writer {
 		streams:  make(map[uint32]*streamState),
 		readySet: make(map[uint32]struct{}),
 	}
+	pw.schemeGen.Store(1)
 	pw.noStreamPadding.Store(scheme == nil || scheme.Stop <= 0)
 	return pw
+}
+
+// SchemeGen returns the current scheme generation counter. It is bumped on
+// every UpdateScheme call so callers can cache per-stream steady-state status
+// with a single atomic compare.
+func (pw *Writer) SchemeGen() uint32 {
+	return pw.schemeGen.Load()
 }
 
 // UpdateScheme replaces the current padding scheme. It takes effect from the
@@ -122,6 +161,7 @@ func (pw *Writer) UpdateScheme(scheme *Scheme) {
 	pw.readyMu.Lock()
 	clear(pw.readySet)
 	pw.readyMu.Unlock()
+	pw.schemeGen.Add(1)
 }
 
 // ForgetStream drops the padding epoch of a stream. Sessions call it when the
@@ -266,9 +306,15 @@ func (pw *Writer) WritePSH(streamID uint32, data []byte) error {
 	state := pw.streams[streamID]
 	if state == nil {
 		pw.nextSeq++
-		state = &streamState{insertedAt: time.Now(), seq: pw.nextSeq}
+		state = &streamState{seq: pw.nextSeq}
 		pw.streams[streamID] = state
 		pw.pruneStreamsLocked()
+	} else if state.ready {
+		if err := pw.writePSHRawLocked(streamID, data); err != nil {
+			return err
+		}
+		state.bytes += int64(pshWireLen(len(data)))
+		return nil
 	}
 
 	idx := state.idx
@@ -325,9 +371,15 @@ func (pw *Writer) WritePSHPreframed(streamID uint32, framed []byte, payloadLen i
 	state := pw.streams[streamID]
 	if state == nil {
 		pw.nextSeq++
-		state = &streamState{insertedAt: time.Now(), seq: pw.nextSeq}
+		state = &streamState{seq: pw.nextSeq}
 		pw.streams[streamID] = state
 		pw.pruneStreamsLocked()
+	} else if state.ready {
+		_, err := pw.w.Write(framed)
+		if err == nil {
+			state.bytes += int64(len(framed))
+		}
+		return true, err
 	}
 
 	idx := state.idx
@@ -391,9 +443,12 @@ func (pw *Writer) WriteSYNWithTarget(streamID uint32, addrData []byte) error {
 	state := pw.streams[streamID]
 	if state == nil {
 		pw.nextSeq++
-		state = &streamState{insertedAt: time.Now(), seq: pw.nextSeq}
+		state = &streamState{seq: pw.nextSeq}
 		pw.streams[streamID] = state
 		pw.pruneStreamsLocked()
+	} else if state.ready {
+		_, err := pw.w.Write(buf)
+		return err
 	}
 	idx := state.idx
 	state.idx++
@@ -422,9 +477,15 @@ func (pw *Writer) writeStreamLocked(frames []*protocol.Frame, id uint32) error {
 	state := pw.streams[id]
 	if state == nil {
 		pw.nextSeq++
-		state = &streamState{insertedAt: time.Now(), seq: pw.nextSeq}
+		state = &streamState{seq: pw.nextSeq}
 		pw.streams[id] = state
 		pw.pruneStreamsLocked()
+	} else if state.ready {
+		if err := pw.writeFramesRawLocked(frames); err != nil {
+			return err
+		}
+		state.bytes += int64(wireLen(frames))
+		return nil
 	}
 
 	idx := state.idx
@@ -466,6 +527,28 @@ func (pw *Writer) writeControlLocked(frames []*protocol.Frame) error {
 		}
 		pw.ctlBytes += int64(wireLen(frames))
 		return nil
+	}
+
+	// Fast stack path for standard ctl=~40-160 (or any single pad-to <= 256B):
+	// avoids sync.Pool Get/Put of a 16 KiB buffer for tiny control frames.
+	if len(segments) == 1 && segments[0].IsPadTo && segments[0].MaxSize <= 256 {
+		size := wireLen(frames)
+		if size+protocol.FrameHeaderLen <= 256 {
+			var stackBuf [256]byte
+			off := 0
+			for _, f := range frames {
+				stackBuf[off] = byte(f.Command)
+				binary.BigEndian.PutUint32(stackBuf[off+1:off+5], f.StreamID)
+				binary.BigEndian.PutUint16(stackBuf[off+5:off+7], uint16(len(f.Data)))
+				off += protocol.FrameHeaderLen
+				if len(f.Data) > 0 {
+					off += copy(stackBuf[off:], f.Data)
+				}
+			}
+			written, err := pw.writePadTo(stackBuf[:off], segments[0], true)
+			pw.ctlBytes += int64(written)
+			return err
+		}
 	}
 
 	bufp, serialized := serializeFramesPooled(frames)
@@ -758,9 +841,7 @@ func (pw *Writer) pruneStreamsLocked() {
 	var oldestID uint32
 	var oldest *streamState
 	for id, state := range pw.streams {
-		if oldest == nil ||
-			state.insertedAt.Before(oldest.insertedAt) ||
-			(state.insertedAt.Equal(oldest.insertedAt) && state.seq < oldest.seq) {
+		if oldest == nil || state.seq < oldest.seq {
 			oldestID, oldest = id, state
 		}
 	}
@@ -813,6 +894,14 @@ func clampWasteSize(size int) int {
 func (pw *Writer) WriteRaw(data []byte) error {
 	pw.mu.Lock()
 	defer pw.mu.Unlock()
+	_, err := pw.w.Write(data)
+	return err
+}
+
+// WriteRawUnlocked writes raw bytes directly to the underlying writer without
+// acquiring pw.mu. Callers MUST already serialize all writes to pw.w externally
+// (e.g. under Session.writeMu). UpdateScheme and ForgetStream never touch pw.w.
+func (pw *Writer) WriteRawUnlocked(data []byte) error {
 	_, err := pw.w.Write(data)
 	return err
 }
@@ -883,20 +972,23 @@ func (kg *KeepaliveGenerator) SetActive(active bool) {
 }
 
 func (kg *KeepaliveGenerator) run() {
-	for {
-		intervalMs := RandomInRange(kg.config.IntervalMinMs, kg.config.IntervalMaxMs)
+	intervalMs := RandomInRange(kg.config.IntervalMinMs, kg.config.IntervalMaxMs)
+	timer := time.NewTimer(time.Duration(intervalMs) * time.Millisecond)
+	defer timer.Stop()
 
+	for {
 		select {
 		case <-kg.stopCh:
 			return
-		case <-time.After(time.Duration(intervalMs) * time.Millisecond):
+		case <-timer.C:
 			// Only send keepalive when idle (no active streams)
-			if kg.isActive.Load() {
-				continue
+			if !kg.isActive.Load() {
+				size := RandomInRange(kg.config.SizeMin, kg.config.SizeMax)
+				wasteFrame := protocol.NewWasteFrame(size)
+				_ = kg.writeFn(wasteFrame)
 			}
-			size := RandomInRange(kg.config.SizeMin, kg.config.SizeMax)
-			wasteFrame := protocol.NewWasteFrame(size)
-			_ = kg.writeFn(wasteFrame)
+			intervalMs = RandomInRange(kg.config.IntervalMinMs, kg.config.IntervalMaxMs)
+			timer.Reset(time.Duration(intervalMs) * time.Millisecond)
 		}
 	}
 }

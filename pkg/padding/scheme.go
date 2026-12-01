@@ -83,9 +83,12 @@ type Scheme struct {
 	// Keepalive configuration for idle-period background waste.
 	Keepalive *KeepaliveConfig
 	// Raw stores the original text for MD5 computation.
-	Raw    string
-	md5Raw string
-	md5Hex string
+	Raw         string
+	md5Raw      string
+	md5Hex      string
+	tablesBuilt bool
+	clientTable [][]Segment
+	serverTable [][]Segment
 }
 
 // Segment represents a single segment in a packet's padding strategy.
@@ -266,7 +269,29 @@ func Parse(text string) (*Scheme, error) {
 	h := md5.Sum([]byte(s.Raw))
 	s.md5Raw = s.Raw
 	s.md5Hex = fmt.Sprintf("%x", h)
+	s.buildLookupTables()
 	return s, nil
+}
+
+func (s *Scheme) buildLookupTables() {
+	if s.Stop <= 0 || s.Stop > 64 {
+		return
+	}
+	s.clientTable = make([][]Segment, s.Stop)
+	s.serverTable = make([][]Segment, s.Stop)
+	for i := 0; i < s.Stop; i++ {
+		if segs, ok := s.ClientRules[i]; ok {
+			s.clientTable[i] = segs
+		} else {
+			s.clientTable[i] = s.Rules[i]
+		}
+		if segs, ok := s.ServerRules[i]; ok {
+			s.serverTable[i] = segs
+		} else {
+			s.serverTable[i] = s.Rules[i]
+		}
+	}
+	s.tablesBuilt = true
 }
 
 // parseRuleKey parses the numeric part of a directional rule key.
@@ -372,6 +397,15 @@ func (s *Scheme) GetSegments(packetIdx int) []Segment {
 func (s *Scheme) GetSegmentsFor(role Role, packetIdx int) []Segment {
 	if packetIdx < 0 || packetIdx >= s.Stop {
 		return nil
+	}
+	if s.tablesBuilt {
+		if role == RoleServer {
+			if packetIdx < len(s.serverTable) {
+				return s.serverTable[packetIdx]
+			}
+		} else if packetIdx < len(s.clientTable) {
+			return s.clientTable[packetIdx]
+		}
 	}
 	if role == RoleServer {
 		if segments, ok := s.ServerRules[packetIdx]; ok {

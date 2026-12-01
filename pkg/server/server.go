@@ -17,7 +17,6 @@ import (
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -94,14 +93,14 @@ type Config struct {
 
 // Server is the TSUNAMI proxy server.
 type Server struct {
-	config     Config
-	auth       UserAuthenticator
-	fallback   *fallback.Handler
-	scheme     *padding.Scheme
-	listener   net.Listener
-	httpSrv    *http.Server
-	site       http.Handler
-	siteHosts  *fronting.CertSelector // nil unless strict SNI is in force
+	config        Config
+	auth          UserAuthenticator
+	fallback      *fallback.Handler
+	scheme        *padding.Scheme
+	listener      net.Listener
+	httpSrv       *http.Server
+	site          http.Handler
+	siteHosts     *fronting.CertSelector // nil unless strict SNI is in force
 	traffic       control.TrafficPolicy
 	frontKeys     [][32]byte
 	nonceCache    *fronting.NonceCache
@@ -181,11 +180,11 @@ func New(config Config) (*Server, error) {
 	}
 
 	return &Server{
-		config:      config,
-		auth:        auth,
-		fallback:    fb,
-		scheme:      scheme,
-		site:        siteHandler,
+		config:        config,
+		auth:          auth,
+		fallback:      fb,
+		scheme:        scheme,
+		site:          siteHandler,
 		traffic:       config.Traffic,
 		frontKeys:     frontKeys,
 		nonceCache:    fronting.NewNonceCache(fronting.ClockSkew + 30*time.Second),
@@ -576,6 +575,7 @@ func bindServerPadding(session *protocol.Session, pw *padding.Writer) {
 	session.SetPaddingPSHWriteFn(pw.WritePSH)
 	session.SetPaddingPSHPreframedWriteFn(pw.WritePSHPreframed)
 	session.SetPaddingCoalesceFns(pw.CanCoalescePSH, pw.WriteRaw)
+	session.SetPaddingFastRawFn(pw.SchemeGen, pw.WriteRawUnlocked)
 	session.SetOnStreamClosed(func(id uint32) {
 		pw.ForgetStream(id)
 	})
@@ -699,12 +699,12 @@ func (s *Server) handleStream(stream *protocol.Stream, user *protocol.UserInfo) 
 	defer stream.Close()
 
 	// Read the target incrementally so it remains correct across short reads
-	// and PSH frame boundaries. A timer closes the stream if the client opens a
-	// stream but never sends a destination, so idle streams cannot pin a
-	// handler goroutine forever.
-	readTimer := time.AfterFunc(10*time.Second, func() { _ = stream.Close() })
+	// and PSH frame boundaries. Using Stream.SetReadDeadline avoids allocating a
+	// background timer goroutine on the FastOpen fast path where the target bytes
+	// are already buffered in recvRing.
+	_ = stream.SetReadDeadline(time.Now().Add(10 * time.Second))
 	target, err := protocol.ReadSocksAddr(stream)
-	readTimer.Stop()
+	_ = stream.SetReadDeadline(time.Time{})
 	if err != nil {
 		log.Printf("tsunami server: decode target addr: %v", err)
 		return
@@ -735,35 +735,24 @@ func (s *Server) handleStream(stream *protocol.Stream, user *protocol.UserInfo) 
 	}
 	defer targetConn.Close()
 
-	if tc, ok := targetConn.(*net.TCPConn); ok {
-		tc.SetNoDelay(true)
-	}
-
-	// Bidirectional relay
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	// Stream → Target
+	// Bidirectional relay: Stream → Target uses Stream.WriteTo (zero-copy +
+	// writev) on one goroutine while Target → Stream runs inline on this
+	// handler goroutine (2 goroutines per stream instead of 3).
+	uploadDone := make(chan struct{})
 	go func() {
-		defer wg.Done()
-		bufp := protocol.RelayBufPool.Get().(*[]byte)
+		defer close(uploadDone)
 		uploadReader := s.traffic.WrapReader(stream, user, control.DirectionUpload)
-		io.CopyBuffer(targetConn, uploadReader, *bufp)
-		protocol.RelayBufPool.Put(bufp)
+		_, _ = io.Copy(targetConn, uploadReader)
 		if tc, ok := targetConn.(*net.TCPConn); ok {
-			tc.CloseWrite()
+			_ = tc.CloseWrite()
 		}
 	}()
 
-	// Target → Stream
-	go func() {
-		defer wg.Done()
-		downloadReader := s.traffic.WrapReader(targetConn, user, control.DirectionDownload)
-		_, _ = protocol.CopyToStream(stream, downloadReader)
-		_ = stream.Close()
-	}()
+	downloadReader := s.traffic.WrapReader(targetConn, user, control.DirectionDownload)
+	_, _ = protocol.CopyToStream(stream, downloadReader)
+	_ = stream.Close()
 
-	wg.Wait()
+	<-uploadDone
 }
 
 func isUoTTarget(target string) bool {
@@ -805,32 +794,42 @@ func (s *Server) doFallback(conn net.Conn, reason string, preReadData []byte, ca
 	log.Printf("tsunami server: fallback relay finished remote=%s reason=%s backend=%s", conn.RemoteAddr(), reason, backend)
 }
 
+var (
+	staticRespCacheNoStore = []string{"no-store"}
+	staticRespContentLen0  = []string{"0"}
+	staticRespOctetStream  = []string{"application/octet-stream"}
+)
+
 func (s *Server) handleFrontingHTTP(w http.ResponseWriter, r *http.Request) {
 	cfg := s.config.Fronting
 
-	w.Header().Set("Server", cfg.ServerHeader)
+	if cfg.ServerHeader != "" {
+		w.Header()["Server"] = []string{cfg.ServerHeader}
+	}
 
+	now := time.Now()
 	// The authenticated tunnel always wins: only requests that fail the
 	// fronting HMAC (or use an unsupported method/protocol) reach the site
 	// handler below.
-	if r.URL.Path == cfg.Path && fronting.VerifyRequest(r, s.frontKeys, time.Now(), fronting.ClockSkew, s.nonceCache) {
-		sid := r.Header.Get(fronting.HeaderSessionID)
-		switch {
-		case r.Method == http.MethodGet && fronting.IsWebSocketUpgrade(r):
-			time.Sleep(fronting.AuthJitter())
-			s.handleFrontingWebSocket(w, r)
-			return
-		case r.Method == http.MethodGet && sid != "":
-			time.Sleep(fronting.AuthJitter())
-			s.handleFrontingSplitGET(w, r, sid)
-			return
-		case r.Method == http.MethodPost && sid != "":
-			s.handleFrontingSplitPOST(w, r, sid)
-			return
-		case r.Method == http.MethodPost:
-			time.Sleep(fronting.AuthJitter())
-			s.handleFrontingHTTP2(w, r)
-			return
+	if r.URL.Path == cfg.Path {
+		if sid, seq, hasSeq, ok := fronting.VerifySplitRequest(r, s.frontKeys, now, fronting.ClockSkew, s.nonceCache); ok {
+			switch {
+			case r.Method == http.MethodGet && fronting.IsWebSocketUpgrade(r):
+				time.Sleep(fronting.AuthJitter())
+				s.handleFrontingWebSocket(w, r)
+				return
+			case r.Method == http.MethodGet && sid != "":
+				time.Sleep(fronting.AuthJitter())
+				s.handleFrontingSplitGET(w, r, sid)
+				return
+			case r.Method == http.MethodPost && sid != "":
+				s.handleFrontingSplitPOST(w, r, sid, seq, hasSeq, now)
+				return
+			case r.Method == http.MethodPost:
+				time.Sleep(fronting.AuthJitter())
+				s.handleFrontingHTTP2(w, r)
+				return
+			}
 		}
 	}
 
@@ -860,8 +859,9 @@ func (s *Server) handleFrontingSplitGET(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Cache-Control", "no-store")
+	hdr := w.Header()
+	hdr["Content-Type"] = staticRespOctetStream
+	hdr["Cache-Control"] = staticRespCacheNoStore
 	w.WriteHeader(http.StatusOK)
 	if flusher, ok := w.(http.Flusher); ok {
 		flusher.Flush()
@@ -870,16 +870,8 @@ func (s *Server) handleFrontingSplitGET(w http.ResponseWriter, r *http.Request, 
 	s.handleConn(conn)
 }
 
-func (s *Server) handleFrontingSplitPOST(w http.ResponseWriter, r *http.Request, sid string) {
-	if r.ProtoMajor < 2 {
-		time.Sleep(fronting.AuthJitter())
-		s.site.ServeHTTP(w, r)
-		return
-	}
-
-	seqStr := r.Header.Get(fronting.HeaderStreamSeq)
-	seq, err := strconv.ParseUint(seqStr, 10, 64)
-	if seqStr == "" || err != nil {
+func (s *Server) handleFrontingSplitPOST(w http.ResponseWriter, r *http.Request, sid string, seq uint64, hasSeq bool, now time.Time) {
+	if r.ProtoMajor < 2 || !hasSeq {
 		time.Sleep(fronting.AuthJitter())
 		s.site.ServeHTTP(w, r)
 		return
@@ -904,8 +896,10 @@ func (s *Server) handleFrontingSplitPOST(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Length", "0")
+	hdr := w.Header()
+	hdr["Date"] = fronting.CachedHTTPDateHeader(now)
+	hdr["Cache-Control"] = staticRespCacheNoStore
+	hdr["Content-Length"] = staticRespContentLen0
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -1262,4 +1256,3 @@ func (s *Server) Close() error {
 	}
 	return errors.Join(errs...)
 }
-

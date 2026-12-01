@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
 	"sync"
 	"testing"
 
@@ -148,5 +149,87 @@ func TestUsageTrackerCachedCounterSurvivesSnapshotAndReset(t *testing.T) {
 	second := tracker.Snapshot()
 	if len(second) != 1 || second[0].UploadBytes != 7 {
 		t.Fatalf("second snapshot = %+v, want 7 upload bytes (cached counter must survive reset)", second)
+	}
+}
+
+func TestTrafficPolicyUnwrapStreamWriteToAndPreframed(t *testing.T) {
+	limiter := NewUserLimiter()
+	unlimited := &protocol.UserInfo{ID: "u-unlimited", SpeedLimitBps: 0}
+
+	// Unlimited user with no UsageTracker must return original reader/rwc unwrapped.
+	raw := bytes.NewReader([]byte("abc"))
+	if got := (TrafficPolicy{Limiter: limiter}).WrapReader(raw, unlimited, DirectionUpload); got != raw {
+		t.Fatal("expected WrapReader to return unwrapped reader for unlimited user without UsageTracker")
+	}
+	cPipe, sPipe := net.Pipe()
+	defer cPipe.Close()
+	defer sPipe.Close()
+	if got := (TrafficPolicy{Limiter: limiter}).WrapReadWriteCloser(cPipe, unlimited); got != cPipe {
+		t.Fatal("expected WrapReadWriteCloser to return unwrapped rwc for unlimited user without UsageTracker")
+	}
+
+	// Wrapped *protocol.Stream must preserve io.WriterTo AND WritePreframedSingle
+	// while accurately accounting upload/download usage.
+	cConn, sConn := net.Pipe()
+	defer cConn.Close()
+	defer sConn.Close()
+	cSess := protocol.NewSession(cConn, 1)
+	sSess := protocol.NewSession(sConn, 1)
+	cSess.EnableFastOpen()
+	sSess.EnableFastOpen()
+
+	tracker := NewUsageTracker()
+	limited := &protocol.UserInfo{ID: "u-limited", SpeedLimitBps: 100 << 20}
+	policy := TrafficPolicy{Limiter: limiter, Usage: tracker}
+
+	serverDone := make(chan error, 1)
+	sSess.SetOnStreamOpen(func(st *protocol.Stream) {
+		defer st.Close()
+		up := policy.WrapReader(st, limited, DirectionUpload)
+		if _, ok := up.(io.WriterTo); !ok {
+			serverDone <- io.ErrShortWrite
+			return
+		}
+		var dst bytes.Buffer
+		if _, err := io.Copy(&dst, up); err != nil {
+			serverDone <- err
+			return
+		}
+		if dst.String() != "upload-via-writeto" {
+			serverDone <- io.ErrUnexpectedEOF
+			return
+		}
+		serverDone <- nil
+	})
+	go func() { _ = cSess.RunEventLoop() }()
+	go func() { _ = sSess.RunEventLoop() }()
+	defer cSess.Close()
+	defer sSess.Close()
+
+	st, err := cSess.OpenStream()
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	wrapped := policy.WrapReadWriteCloser(st, limited)
+	pf, ok := wrapped.(interface {
+		WritePreframedSingle(framed []byte, payloadLen int) error
+	})
+	if !ok {
+		t.Fatal("expected wrapped stream to implement WritePreframedSingle")
+	}
+	payload := []byte("upload-via-writeto")
+	framed := make([]byte, protocol.FrameHeaderLen+len(payload))
+	copy(framed[protocol.FrameHeaderLen:], payload)
+	if err := pf.WritePreframedSingle(framed, len(payload)); err != nil {
+		t.Fatalf("WritePreframedSingle: %v", err)
+	}
+	_ = wrapped.Close()
+
+	if err := <-serverDone; err != nil {
+		t.Fatalf("server upload verify: %v", err)
+	}
+	deltas := tracker.Snapshot()
+	if len(deltas) != 1 || deltas[0].UploadBytes != int64(len(payload)) || deltas[0].DownloadBytes != int64(len(payload)) {
+		t.Fatalf("unexpected usage deltas: %+v", deltas)
 	}
 }

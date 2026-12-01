@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"sync"
@@ -18,20 +19,20 @@ import (
 )
 
 const (
-	uotBatchSize      = 32
-	uotMaxUDPPacket   = 65535
-	uotMaxFrameHeader = 1 + 16 + 2 + 2
+	uotSendBatchSize = 32
+	uotRecvBatchSize = 16
+	uotMaxUDPPacket  = 65535
 )
 
-type uotBatchSlab struct {
-	bufs [uotBatchSize][uotMaxUDPPacket]byte
+type uotRecvSlab struct {
+	bufs [uotRecvBatchSize][uotMaxUDPPacket]byte
 	out  []byte
 }
 
-var uotBatchSlabPool = sync.Pool{
+var uotRecvSlabPool = sync.Pool{
 	New: func() any {
-		return &uotBatchSlab{
-			out: make([]byte, 0, uotBatchSize*(uotMaxFrameHeader+1500)),
+		return &uotRecvSlab{
+			out: make([]byte, protocol.FrameHeaderLen, protocol.FrameHeaderLen+protocol.AlignedRelayPayloadLen),
 		}
 	},
 }
@@ -51,17 +52,28 @@ func newBatchConn(udpConn *net.UDPConn) batchConn {
 func (r *Relay) streamToUDP() {
 	defer r.cleanupNAT()
 
-	br := bufio.NewReaderSize(r.stream, uotStreamReadBufBytes)
-	bw := newBatchConn(r.udpConn)
-	slab := uotBatchSlabPool.Get().(*uotBatchSlab)
-	defer uotBatchSlabPool.Put(slab)
+	br := uotStreamReaderPool.Get().(*bufio.Reader)
+	br.Reset(r.stream)
+	defer func() {
+		br.Reset(nil)
+		uotStreamReaderPool.Put(br)
+	}()
 
-	var msgs [uotBatchSize]ipv6.Message
-	var addrs [uotBatchSize]net.UDPAddr
-	var ip4Bufs [uotBatchSize][4]byte
-	var ip16Bufs [uotBatchSize][16]byte
+	var fallbackBufp *[]byte
+	defer func() {
+		if fallbackBufp != nil {
+			uotFallbackPayloadPool.Put(fallbackBufp)
+		}
+	}()
+
+	bw := newBatchConn(r.udpConn)
+
+	var msgs [uotSendBatchSize]ipv6.Message
+	var addrs [uotSendBatchSize]net.UDPAddr
+	var ip4Bufs [uotSendBatchSize][4]byte
+	var ip16Bufs [uotSendBatchSize][16]byte
 	for i := range msgs {
-		msgs[i].Buffers = [][]byte{slab.bufs[i][:]}
+		msgs[i].Buffers = make([][]byte, 1)
 		msgs[i].Addr = &addrs[i]
 	}
 
@@ -72,11 +84,48 @@ func (r *Relay) streamToUDP() {
 	batchSupported := true
 
 	for {
-		rawAP, domainTarget, isIP, data, err := readUoTPacket(br, slab.bufs[0][:], &domainScratch)
-		if err != nil {
+		avail := br.Buffered()
+		if avail == 0 {
+			if _, err := br.Peek(1); err != nil {
+				return
+			}
+			avail = br.Buffered()
+		}
+		buf, _ := br.Peek(avail)
+		rawAP, domainTarget, isIP, data, consumed, complete, parseErr := parseUoTPacketFromSlice(buf)
+		if parseErr != nil {
 			return
 		}
+		if !complete {
+			// Slow path: packet straddles the 64 KiB bufio boundary.
+			if fallbackBufp == nil {
+				fallbackBufp = uotFallbackPayloadPool.Get().(*[]byte)
+			}
+			rAP, dTarget, ipFlag, d, err := readUoTPacket(br, *fallbackBufp, &domainScratch)
+			if err != nil {
+				return
+			}
+			if r.resolve == nil {
+				continue
+			}
+			now := time.Now()
+			var ap netip.AddrPort
+			var ok bool
+			if ipFlag {
+				ap, ok = r.resolveIPCached(rAP, now)
+			} else {
+				ap, ok = r.resolveDomainCached(dTarget, now)
+			}
+			if !ok {
+				continue
+			}
+			r.touchNAT(ap, now.UnixNano(), &lastAP, &lastTouchNs, refreshStepNs)
+			_, _ = r.udpConn.WriteToUDPAddrPort(d, ap)
+			continue
+		}
+
 		if r.resolve == nil {
+			_, _ = br.Discard(consumed)
 			continue
 		}
 
@@ -89,27 +138,48 @@ func (r *Relay) streamToUDP() {
 			ap, ok = r.resolveDomainCached(domainTarget, now)
 		}
 		if !ok {
+			_, _ = br.Discard(consumed)
 			continue
 		}
 		nowNs := now.UnixNano()
 		r.touchNAT(ap, nowNs, &lastAP, &lastTouchNs, refreshStepNs)
 
-		// Single-packet fast path: when no additional complete packet is buffered
-		// in br, write immediately with 0us delay and zero UDPAddr conversion.
-		if !batchSupported || !hasCompleteBufferedUoTPacket(br) {
+		// Peek ahead in the same buffer without copying: if no second complete
+		// packet is ready, send immediately with 0us delay and zero UDPAddr work.
+		offset := consumed
+		rAP2, dTarget2, ipFlag2, d2, c2, complete2, parseErr2 := parseUoTPacketFromSlice(buf[offset:])
+		if !batchSupported || parseErr2 != nil || !complete2 {
 			_, _ = r.udpConn.WriteToUDPAddrPort(data, ap)
+			_, _ = br.Discard(offset)
 			continue
 		}
 
-		// Burst path: drain up to uotBatchSize complete buffered packets and flush
-		// via a single Linux sendmmsg (WriteBatch) syscall.
+		// Burst path: build zero-copy iovecs pointing directly into br's buffer
+		// and flush up to uotSendBatchSize packets via a single sendmmsg syscall.
 		setBatchMsg(&msgs[0], &addrs[0], &ip4Bufs[0], &ip16Bufs[0], data, ap)
 		count := 1
-		for count < uotBatchSize && hasCompleteBufferedUoTPacket(br) {
-			rAP, dTarget, ipFlag, d, rErr := readUoTPacket(br, slab.bufs[count][:], &domainScratch)
-			if rErr != nil {
+
+		// Consume the already-parsed 2nd packet.
+		offset += c2
+		var ap2 netip.AddrPort
+		var ok2 bool
+		if ipFlag2 {
+			ap2, ok2 = r.resolveIPCached(rAP2, now)
+		} else {
+			ap2, ok2 = r.resolveDomainCached(dTarget2, now)
+		}
+		if ok2 {
+			r.touchNAT(ap2, nowNs, &lastAP, &lastTouchNs, refreshStepNs)
+			setBatchMsg(&msgs[count], &addrs[count], &ip4Bufs[count], &ip16Bufs[count], d2, ap2)
+			count++
+		}
+
+		for count < uotSendBatchSize && offset < len(buf) {
+			rAP, dTarget, ipFlag, d, c, comp, pErr := parseUoTPacketFromSlice(buf[offset:])
+			if pErr != nil || !comp {
 				break
 			}
+			offset += c
 			var targetAP netip.AddrPort
 			var valid bool
 			if ipFlag {
@@ -128,6 +198,9 @@ func (r *Relay) streamToUDP() {
 		sent := 0
 		for sent < count {
 			n, wErr := bw.WriteBatch(msgs[sent:count], 0)
+			if n > 0 {
+				sent += n
+			}
 			if wErr != nil {
 				if errors.Is(wErr, syscall.ENOSYS) || errors.Is(wErr, syscall.EOPNOTSUPP) {
 					batchSupported = false
@@ -136,14 +209,22 @@ func (r *Relay) streamToUDP() {
 							_, _ = r.udpConn.WriteToUDP(msgs[i].Buffers[0], ua)
 						}
 					}
+					break
 				}
-				break
+				if n == 0 {
+					// Skip only the single failing datagram (e.g. ENETUNREACH/EMSGSIZE)
+					// so remaining valid packets in the batch are still delivered.
+					sent++
+				}
+				continue
 			}
 			if n <= 0 {
 				break
 			}
-			sent += n
 		}
+
+		// Discard only after WriteBatch has finished reading slices from buf.
+		_, _ = br.Discard(offset)
 	}
 }
 
@@ -167,20 +248,34 @@ type validUDPReply struct {
 	ap  netip.AddrPort
 }
 
+func writeUoTBatchOut(w io.Writer, pf preframedSingleWriter, out []byte) error {
+	payloadLen := len(out) - protocol.FrameHeaderLen
+	if payloadLen <= 0 {
+		return nil
+	}
+	if pf != nil && payloadLen <= protocol.AlignedRelayPayloadLen {
+		return pf.WritePreframedSingle(out, payloadLen)
+	}
+	_, err := w.Write(out[protocol.FrameHeaderLen:])
+	return err
+}
+
 func (r *Relay) udpToStream() {
 	br := newBatchConn(r.udpConn)
+	pfWriter, _ := r.stream.(preframedSingleWriter)
 
-	slab := uotBatchSlabPool.Get().(*uotBatchSlab)
+	slab := uotRecvSlabPool.Get().(*uotRecvSlab)
 	defer func() {
-		if cap(slab.out) <= uotBatchSize*(uotMaxFrameHeader+4096) {
-			slab.out = slab.out[:0]
+		const maxPooledOutCap = protocol.FrameHeaderLen + protocol.AlignedRelayPayloadLen + 4096
+		if cap(slab.out) <= maxPooledOutCap {
+			slab.out = slab.out[:protocol.FrameHeaderLen]
 		} else {
-			slab.out = make([]byte, 0, uotBatchSize*(uotMaxFrameHeader+1500))
+			slab.out = make([]byte, protocol.FrameHeaderLen, protocol.FrameHeaderLen+protocol.AlignedRelayPayloadLen)
 		}
-		uotBatchSlabPool.Put(slab)
+		uotRecvSlabPool.Put(slab)
 	}()
 
-	var msgs [uotBatchSize]ipv6.Message
+	var msgs [uotRecvBatchSize]ipv6.Message
 	for i := range msgs {
 		msgs[i].Buffers = [][]byte{slab.bufs[i][:]}
 	}
@@ -217,7 +312,7 @@ func (r *Relay) udpToStream() {
 		}
 
 		nowNs := time.Now().UnixNano()
-		var valid [uotBatchSize]validUDPReply
+		var valid [uotRecvBatchSize]validUDPReply
 		validCount := 0
 
 		// Hold r.mu ONLY for NAT validation (and periodic expiry sweep); keep
@@ -262,10 +357,22 @@ func (r *Relay) udpToStream() {
 			continue
 		}
 
-		out := slab.out[:0]
+		out := slab.out[:protocol.FrameHeaderLen]
 		for j := 0; j < validCount; j++ {
 			item := valid[j]
 			uAddr := item.ap.Addr()
+			hdrLen := 21
+			if uAddr.Is4() {
+				hdrLen = 9
+			}
+			pktLen := hdrLen + item.n
+			if len(out) > protocol.FrameHeaderLen && (len(out)-protocol.FrameHeaderLen)+pktLen > protocol.AlignedRelayPayloadLen {
+				slab.out = out
+				if err := writeUoTBatchOut(r.stream, pfWriter, out); err != nil {
+					return
+				}
+				out = out[:protocol.FrameHeaderLen]
+			}
 			if uAddr.Is4() {
 				ip4 := uAddr.As4()
 				var hdr [9]byte
@@ -287,8 +394,10 @@ func (r *Relay) udpToStream() {
 		}
 
 		slab.out = out
-		if _, err := r.stream.Write(out); err != nil {
-			return
+		if len(out) > protocol.FrameHeaderLen {
+			if err := writeUoTBatchOut(r.stream, pfWriter, out); err != nil {
+				return
+			}
 		}
 	}
 }

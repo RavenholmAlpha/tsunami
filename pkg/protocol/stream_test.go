@@ -509,3 +509,49 @@ func TestSessionCoalescedMultiStreamAndPriorityGate(t *testing.T) {
 		t.Fatalf("expected multi-stream coalescing to reduce conn.Write calls below %d, got %d", totalBulkWrites, actualConnWrites)
 	}
 }
+
+func TestStreamWriteToAndObserved(t *testing.T) {
+	stream := newStream(1, NewSession(&testReadWriteCloser{}, 1))
+	chunks := [][]byte{
+		bytes.Repeat([]byte("L"), 100),
+		bytes.Repeat([]byte("S"), 4096),
+		bytes.Repeat([]byte("A"), 2048),
+		bytes.Repeat([]byte("B"), 3072),
+		bytes.Repeat([]byte("C"), 1024),
+	}
+	for _, c := range chunks {
+		if err := stream.deliverData(c); err != nil {
+			t.Fatalf("deliverData: %v", err)
+		}
+	}
+	stream.closeByRemote(nil)
+
+	// Consume 40 bytes from the first chunk so WriteToObserved also exercises
+	// the recvLeftChunk fast path alongside multi-chunk net.Buffers writev.
+	head := make([]byte, 40)
+	if _, err := io.ReadFull(stream, head); err != nil {
+		t.Fatalf("ReadFull head: %v", err)
+	}
+
+	var out bytes.Buffer
+	var observedTotal int
+	n, err := stream.WriteToObserved(&out, func(written int) error {
+		observedTotal += written
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WriteToObserved: %v", err)
+	}
+
+	var want bytes.Buffer
+	for _, c := range chunks {
+		want.Write(c)
+	}
+	wantTail := want.Bytes()[40:]
+	if n != int64(len(wantTail)) || observedTotal != len(wantTail) {
+		t.Fatalf("written=%d observed=%d, want %d", n, observedTotal, len(wantTail))
+	}
+	if !bytes.Equal(out.Bytes(), wantTail) {
+		t.Fatal("WriteToObserved payload mismatch")
+	}
+}
